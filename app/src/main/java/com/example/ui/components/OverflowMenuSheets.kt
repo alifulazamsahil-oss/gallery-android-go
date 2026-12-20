@@ -489,6 +489,8 @@ fun AboutGalleryDialog(onDismiss: () -> Unit) {
 @Composable
 fun MediaBridgeOnboardingSheet(
     status: com.example.media.MediaBridgeStatus?,
+    onRequestPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onSandboxImport: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -506,10 +508,10 @@ fun MediaBridgeOnboardingSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Auto-Scan Media Bridge",
+                text = if (status?.hasAnyPermission == true) "Auto-Scan Status" else "Grant Media Access",
                 style = MaterialTheme.typography.headlineSmall,
                 color = tokens.inkPrimary
             )
@@ -519,51 +521,89 @@ fun MediaBridgeOnboardingSheet(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = status?.bridgeModeLabel ?: "Sandbox Mode (Photo Picker)",
+                        text = status?.bridgeModeLabel ?: "Permission Required",
                         style = MaterialTheme.typography.titleSmall,
                         color = tokens.primaryTextColor,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         text = status?.statusDetail
-                            ?: "Real Android Go builds auto-index device folders through MediaStore.",
+                            ?: "Allow Photos & Videos access so Gallery automatically indexes your camera roll, screenshots, and videos.",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.inkSecondary
                     )
-                    if (status != null) {
+                    if (status != null && status.hasAnyPermission) {
                         Text(
-                            text = "Hook permission: ${status.requiredPermission.substringAfterLast('.')}",
+                            text = "Indexed ${status.imageCount} photos • ${status.videoCount} videos",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.primaryTextColor,
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else if (status != null) {
+                        Text(
+                            text = "Permissions: ${status.requiredPermissions.joinToString(", ") { it.substringAfterLast('.') }}",
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.inkSecondary
                         )
                     }
                 }
             }
-            Button(
-                onClick = {
-                    onDismiss()
-                    onSandboxImport()
-                },
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.primaryColor,
-                    contentColor = tokens.onPrimaryColor
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("media_bridge_sandbox_import_button")
-            ) {
-                Text("Sandbox Test Import (Photo Picker)")
+            if (status?.hasFullAccess != true) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onRequestPermission()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tokens.primaryColor,
+                        contentColor = tokens.onPrimaryColor
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("media_bridge_grant_button")
+                ) {
+                    Text("Grant Photos & Videos Access")
+                }
             }
-            OutlinedButton(
-                onClick = onDismiss,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, tokens.hairlineStroke),
-                modifier = Modifier.fillMaxWidth().height(48.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Close", color = tokens.inkPrimary)
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenAppSettings()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, tokens.hairlineStroke),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text("App Settings", color = tokens.inkPrimary)
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onSandboxImport()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, tokens.hairlineStroke),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("media_bridge_sandbox_import_button")
+                ) {
+                    Text("Pick Manually", color = tokens.inkPrimary)
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Not Now", color = tokens.inkSecondary)
             }
         }
     }
 }
+

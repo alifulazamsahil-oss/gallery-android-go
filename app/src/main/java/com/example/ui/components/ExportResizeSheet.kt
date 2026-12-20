@@ -42,21 +42,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.ExportPreset
 import com.example.model.PhotoEditState
 import com.example.model.PhotoItem
 import com.example.ui.theme.WatercolorTheme
 import kotlin.math.roundToInt
-
-private enum class ExportPreset(
-    val label: String,
-    val detail: String,
-    val maxDimension: Int,
-    val defaultQuality: Int
-) {
-    MESSAGING("WhatsApp Friendly", "1280px max • compact size", 1280, 78),
-    BALANCED("Balanced", "1600px max • crisp detail", 1600, 85),
-    ORIGINAL_HD("High Quality", "1920px max • light compression", 1920, 92)
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,24 +54,31 @@ fun ExportResizeSheet(
     photo: PhotoItem,
     edits: PhotoEditState,
     isExporting: Boolean,
+    defaultPreset: ExportPreset = ExportPreset.WHATSAPP,
     onExport: (maxDimension: Int, jpegQuality: Int) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val tokens = WatercolorTheme.tokens
-    var selectedPreset by remember { mutableStateOf(ExportPreset.MESSAGING) }
-    var quality by remember { mutableIntStateOf(ExportPreset.MESSAGING.defaultQuality) }
+    var selectedPreset by remember(defaultPreset) { mutableStateOf(defaultPreset) }
+    var quality by remember(defaultPreset) { mutableIntStateOf(defaultPreset.defaultQuality) }
 
-    val (outW, outH) = remember(photo.width, photo.height, edits.rotationDegrees, edits.cropAspect, selectedPreset) {
+    val (outW, outH) = remember(photo.width, photo.height, edits.rotationDegrees, edits.cropAspect, edits.cropRect, selectedPreset) {
         val rawW = if (edits.rotationDegrees % 180 != 0) photo.height else photo.width
         val rawH = if (edits.rotationDegrees % 180 != 0) photo.width else photo.height
-        val targetAspect = edits.cropAspect.ratio ?: (rawW.toFloat() / rawH.toFloat().coerceAtLeast(1f))
+        val effW = if (!edits.cropRect.isFullFrame) (rawW * edits.cropRect.width) else rawW.toFloat()
+        val effH = if (!edits.cropRect.isFullFrame) (rawH * edits.cropRect.height) else rawH.toFloat()
+        val targetAspect = if (!edits.cropRect.isFullFrame) {
+            (effW / effH.coerceAtLeast(1f))
+        } else {
+            edits.cropAspect.ratio ?: (rawW.toFloat() / rawH.toFloat().coerceAtLeast(1f))
+        }
         val maxD = selectedPreset.maxDimension
         if (targetAspect >= 1f) {
-            val w = minOf(maxD, maxOf(rawW, 1))
+            val w = minOf(maxD, maxOf(effW.roundToInt(), 1))
             w to (w / targetAspect).roundToInt().coerceAtLeast(1)
         } else {
-            val h = minOf(maxD, maxOf(rawH, 1))
+            val h = minOf(maxD, maxOf(effH.roundToInt(), 1))
             (h * targetAspect).roundToInt().coerceAtLeast(1) to h
         }
     }

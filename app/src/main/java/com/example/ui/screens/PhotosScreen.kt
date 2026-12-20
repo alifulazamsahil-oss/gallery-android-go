@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -95,6 +96,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.model.PhotoItem
 import com.example.ui.components.GalleryPhotoImage
+import com.example.ui.components.LocalLowRamMode
 import com.example.ui.components.WatercolorGlassCard
 import com.example.ui.theme.WatercolorTheme
 import java.util.Locale
@@ -128,13 +130,11 @@ fun PhotosScreen(
     var gridOriginInRoot by remember { mutableStateOf(Offset.Zero) }
 
     val grouped = remember(photos) {
-        val order = listOf("Today", "This week", "Earlier")
-        photos.groupBy { it.dateLabel }
+        photos
+            .sortedByDescending { it.timestampMillis }
+            .groupBy { it.dateLabel }
             .entries
-            .sortedBy { entry ->
-                val idx = order.indexOf(entry.key)
-                if (idx >= 0) idx else order.size
-            }
+            .toList()
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -238,50 +238,42 @@ fun PhotosScreen(
                     horizontalArrangement = Arrangement.spacedBy(if (columns == 2) 8.dp else 5.dp),
                     verticalArrangement = Arrangement.spacedBy(if (columns == 2) 8.dp else 5.dp)
                 ) {
-                    // Clean timeline header (or active Selection status header)
-                    item(
-                        key = "photos_header_bar",
-                        span = { GridItemSpan(maxLineSpan) }
-                    ) {
-                        WatercolorGlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                            shape = RoundedCornerShape(22.dp)
+                    // Show header ONLY during active multi-select mode (no Timeline summary card above Today)
+                    if (isSelectionMode) {
+                        item(
+                            key = "photos_selection_header_bar",
+                            span = { GridItemSpan(maxLineSpan) }
                         ) {
-                            Row(
+                            WatercolorGlassCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                    .padding(bottom = 8.dp),
+                                shape = RoundedCornerShape(22.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (isSelectionMode) {
-                                            "${selectedIds.size} selected"
-                                        } else {
-                                            headerTitle ?: "Timeline"
-                                        },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = tokens.inkPrimary,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = if (isSelectionMode) {
-                                            "Drag across photos to select more"
-                                        } else {
-                                            headerSubtitle ?: "${photos.size} ${if (photos.size == 1) "photo" else "photos"}  •  Hold to select"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = tokens.inkSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (isSelectionMode) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${selectedIds.size} selected",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = tokens.inkPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Drag across photos to select more",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     IconButton(
                                         onClick = onClearSelection,
                                         modifier = Modifier.testTag("selection_clear_button")
@@ -376,7 +368,7 @@ fun PhotosScreen(
                         ) {
                             BatchBarItem(
                                 icon = Icons.Outlined.Lock,
-                                label = "Lock",
+                                label = "Lock (${selectedIds.size})",
                                 tint = tokens.primaryTextColor,
                                 onClick = { onLockSelected(selectedIds) },
                                 testTag = "batch_lock_button"
@@ -519,7 +511,24 @@ private fun PhotoGridTile(
                     .size(22.dp)
                     .background(if (isSelected) Color.White else Color.Transparent, CircleShape)
             )
-        } else if (photo.isFavorite) {
+        } else if (photo.mediaKind == com.example.model.MediaKind.VIDEO) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "▶ ${com.example.media.AndroidMediaBridge.formatDuration(photo.durationMillis)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+        if (!isSelectionMode && photo.isFavorite) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -630,7 +639,10 @@ fun PhotoPreviewDialog(
                 )
             }
 
-            // Adaptive floating top bar
+            val lowRam = LocalLowRamMode.current
+            val isZoomed = scale > 1.02f
+
+            // Adaptive floating top bar (metadata subtitle fades gently while zoomed)
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -651,13 +663,19 @@ fun PhotoPreviewDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "${photo.dateLabel} • ${photo.width}×${photo.height} • ${photo.sizeLabel}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.80f)
-                    )
+                    AnimatedVisibility(
+                        visible = !isZoomed,
+                        enter = fadeIn(tween(if (lowRam) 90 else 150)),
+                        exit = fadeOut(tween(if (lowRam) 80 else 120))
+                    ) {
+                        Text(
+                            text = "${photo.dateLabel} • ${photo.width}×${photo.height} • ${photo.sizeLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.80f)
+                        )
+                    }
                 }
-                if (scale > 1.05f) {
+                if (scale > 1.02f) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -699,53 +717,71 @@ fun PhotoPreviewDialog(
                 }
             }
 
-            // Floating adaptive watercolor bottom action bar (Edit, Lock, Delete, Info/Compress)
-            WatercolorGlassCard(
-                shape = RoundedCornerShape(30.dp),
-                strong = true,
+            // Floating adaptive watercolor bottom action bar — auto-hides smoothly when zoomed > 1.02x
+            AnimatedVisibility(
+                visible = !isZoomed,
+                enter = if (lowRam) {
+                    fadeIn(animationSpec = tween(durationMillis = 110))
+                } else {
+                    fadeIn(animationSpec = tween(durationMillis = 180)) +
+                        slideInVertically(animationSpec = tween(durationMillis = 180)) { it / 2 }
+                },
+                exit = if (lowRam) {
+                    fadeOut(animationSpec = tween(durationMillis = 90))
+                } else {
+                    fadeOut(animationSpec = tween(durationMillis = 140)) +
+                        slideOutVertically(animationSpec = tween(durationMillis = 140)) { it / 2 }
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 18.dp)
                     .fillMaxWidth()
-                    .testTag("viewer_floating_action_bar")
             ) {
-                Row(
+                WatercolorGlassCard(
+                    shape = RoundedCornerShape(30.dp),
+                    strong = true,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(tokens.sheetSurface.copy(alpha = 0.88f))
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
+                        .testTag("viewer_floating_action_bar")
                 ) {
-                    ViewerBarButton(
-                        icon = Icons.Outlined.Edit,
-                        label = "Edit",
-                        tint = tokens.inkPrimary,
-                        onClick = onEdit,
-                        testTag = "preview_edit_button"
-                    )
-                    ViewerBarButton(
-                        icon = if (photo.isPrivate) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
-                        label = if (photo.isPrivate) "Unlock" else "Lock",
-                        tint = tokens.primaryTextColor,
-                        onClick = onTogglePrivate,
-                        testTag = "preview_private_button"
-                    )
-                    ViewerBarButton(
-                        icon = Icons.Outlined.DeleteOutline,
-                        label = "Delete",
-                        tint = MaterialTheme.colorScheme.error,
-                        onClick = { showDeleteConfirm = true },
-                        testTag = "preview_delete_button"
-                    )
-                    ViewerBarButton(
-                        icon = Icons.Outlined.Info,
-                        label = "Info",
-                        tint = tokens.inkPrimary,
-                        onClick = { showInfoSheet = true },
-                        testTag = "preview_info_button"
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(tokens.sheetSurface.copy(alpha = 0.88f))
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ViewerBarButton(
+                            icon = Icons.Outlined.Edit,
+                            label = "Edit",
+                            tint = tokens.inkPrimary,
+                            onClick = onEdit,
+                            testTag = "preview_edit_button"
+                        )
+                        ViewerBarButton(
+                            icon = if (photo.isPrivate) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                            label = if (photo.isPrivate) "Unlock" else "Lock",
+                            tint = tokens.primaryTextColor,
+                            onClick = onTogglePrivate,
+                            testTag = "preview_private_button"
+                        )
+                        ViewerBarButton(
+                            icon = Icons.Outlined.DeleteOutline,
+                            label = "Delete",
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = { showDeleteConfirm = true },
+                            testTag = "preview_delete_button"
+                        )
+                        ViewerBarButton(
+                            icon = Icons.Outlined.Info,
+                            label = "Info",
+                            tint = tokens.inkPrimary,
+                            onClick = { showInfoSheet = true },
+                            testTag = "preview_info_button"
+                        )
+                    }
                 }
             }
         }

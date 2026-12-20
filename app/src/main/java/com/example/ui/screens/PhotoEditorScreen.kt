@@ -62,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -71,11 +72,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.CropAspect
+import com.example.model.CropRect
 import com.example.model.DrawStroke
 import com.example.model.NormalizedPoint
 import com.example.model.PhotoEditState
@@ -85,9 +88,10 @@ import com.example.model.TextStamp
 import com.example.ui.components.GalleryPhotoImage
 import com.example.ui.theme.EditorPalette
 import com.example.ui.theme.WatercolorTheme
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 private enum class EditorTool(val label: String) {
     ADJUST("Adjust"),
@@ -105,10 +109,24 @@ private enum class AdjustParam(val label: String, val range: ClosedFloatingPoint
     VIGNETTE("Vignette", 0f..1f)
 }
 
+internal enum class CropHandle {
+    NONE,
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT,
+    LEFT,
+    RIGHT,
+    TOP,
+    BOTTOM,
+    MOVE_INSIDE
+}
+
 /**
- * Lightweight non-destructive photo editor modal.
- * Preview runs purely with GPU ColorMatrix + Compose Canvas overlays;
- * original image stays untouched until the user chooses "Export Copy".
+ * Lightweight non-destructive photo editor modal featuring:
+ * - Freehand draggable crop box (4 corners + 4 edges + move) AND aspect presets (Free, Original, 1:1, 4:3, 3:4, 16:9)
+ * - Live rule-of-thirds overlay grid & dimmed crop scrim
+ * - Hardware ColorMatrix adjustments, filters, draw strokes, and text stamps
  */
 @Composable
 fun PhotoEditorScreen(
@@ -128,11 +146,16 @@ fun PhotoEditorScreen(
     var showTextDialog by remember { mutableStateOf(false) }
 
     val baseAspect = remember(photo.width, photo.height, draft.rotationDegrees) {
-        val raw = (photo.width.toFloat() / photo.height.toFloat()).coerceIn(0.55f, 1.85f)
+        val raw = (photo.width.toFloat() / photo.height.toFloat().coerceAtLeast(1f)).coerceIn(0.55f, 1.85f)
         val rotated = draft.rotationDegrees % 180 != 0
         if (rotated) 1f / raw else raw
     }
-    val displayAspect = draft.cropAspect.ratio ?: baseAspect
+
+    val activeAspectRatio: Float? = when (draft.cropAspect) {
+        CropAspect.FREE -> null
+        CropAspect.ORIGINAL -> baseAspect
+        else -> draft.cropAspect.ratio
+    }
 
     Box(
         modifier = Modifier
@@ -155,7 +178,13 @@ fun PhotoEditorScreen(
                     Icon(Icons.Outlined.Close, contentDescription = "Close editor", tint = Color.White)
                 }
                 Text(
-                    text = "Edit",
+                    text = if (activeTool == EditorTool.CROP) {
+                        val pctW = (draft.cropRect.width * 100).toInt()
+                        val pctH = (draft.cropRect.height * 100).toInt()
+                        "Crop  •  $pctW% × $pctH%"
+                    } else {
+                        "Edit"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
                     modifier = Modifier.weight(1f)
@@ -202,7 +231,7 @@ fun PhotoEditorScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(displayAspect.coerceIn(0.6f, 1.8f))
+                        .aspectRatio(baseAspect.coerceIn(0.6f, 1.8f))
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF1A222E))
                         .pointerInput(activeTool, brushColor, brushRatio) {
@@ -243,7 +272,7 @@ fun PhotoEditorScreen(
                     GalleryPhotoImage(
                         photo = photo,
                         contentDescription = photo.title,
-                        contentScale = ContentScale.Crop,
+                        contentScale = ContentScale.Fit,
                         thumbnailMaxPx = 1200,
                         editsOverride = draft,
                         modifier = Modifier.fillMaxSize()
@@ -322,6 +351,24 @@ fun PhotoEditorScreen(
                             )
                         }
                     }
+
+                    // Dim exterior scrim for non-Crop tools if user applied a custom CropRect
+                    if (activeTool != EditorTool.CROP && !draft.cropRect.isFullFrame) {
+                        CropDimOverlay(cropRect = draft.cropRect, drawHandles = false, accentColor = tokens.primaryColor)
+                    }
+
+                    // Interactive freehand + preset Crop overlay with draggable handles & rule-of-thirds grid
+                    if (activeTool == EditorTool.CROP) {
+                        InteractiveCropOverlay(
+                            cropRect = draft.cropRect,
+                            frameAspect = baseAspect,
+                            lockedAspectRatio = activeAspectRatio,
+                            accentColor = tokens.primaryColor,
+                            onCropRectChange = { nextRect ->
+                                draft = draft.copy(cropRect = nextRect)
+                            }
+                        )
+                    }
                 }
             }
 
@@ -338,7 +385,7 @@ fun PhotoEditorScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(106.dp)
+                        .height(112.dp)
                         .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -403,7 +450,7 @@ fun PhotoEditorScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = String.format("%.2f", currentValue),
+                                        text = String.format(Locale.getDefault(), "%.2f", currentValue),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White.copy(alpha = 0.85f),
                                         modifier = Modifier.width(38.dp)
@@ -469,17 +516,29 @@ fun PhotoEditorScreen(
                                     CropAspect.entries.forEach { aspect ->
                                         val selected = draft.cropAspect == aspect
                                         OutlinedButton(
-                                            onClick = { draft = draft.copy(cropAspect = aspect) },
+                                            onClick = {
+                                                val snappedRect = when (aspect) {
+                                                    CropAspect.FREE -> draft.cropRect
+                                                    CropAspect.ORIGINAL -> CropRect.FULL
+                                                    else -> CropRect.centeredForRatio(
+                                                        targetRatio = aspect.ratio ?: baseAspect,
+                                                        frameAspect = baseAspect
+                                                    )
+                                                }
+                                                draft = draft.copy(cropAspect = aspect, cropRect = snappedRect)
+                                            },
                                             shape = RoundedCornerShape(12.dp),
                                             border = BorderStroke(
                                                 1.dp,
                                                 if (selected) tokens.primaryColor else Color.White.copy(alpha = 0.22f)
                                             ),
                                             colors = ButtonDefaults.outlinedButtonColors(
-                                                containerColor = if (selected) tokens.primaryColor.copy(alpha = 0.25f) else Color.Transparent,
+                                                containerColor = if (selected) tokens.primaryColor.copy(alpha = 0.28f) else Color.Transparent,
                                                 contentColor = Color.White
                                             ),
-                                            modifier = Modifier.height(40.dp)
+                                            modifier = Modifier
+                                                .height(40.dp)
+                                                .testTag("crop_preset_${aspect.name.lowercase()}")
                                         ) {
                                             Text(aspect.displayName, style = MaterialTheme.typography.labelSmall)
                                         }
@@ -487,11 +546,14 @@ fun PhotoEditorScreen(
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            draft = draft.copy(rotationDegrees = (draft.rotationDegrees + 90) % 360)
+                                            draft = draft.copy(
+                                                rotationDegrees = (draft.rotationDegrees + 90) % 360,
+                                                cropRect = CropRect.FULL
+                                            )
                                         },
                                         shape = RoundedCornerShape(12.dp),
                                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
@@ -521,6 +583,17 @@ fun PhotoEditorScreen(
                                         modifier = Modifier.weight(1f).height(44.dp)
                                     ) {
                                         Text("Flip V")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            draft = draft.copy(cropAspect = CropAspect.FREE, cropRect = CropRect.FULL)
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                        modifier = Modifier.height(44.dp)
+                                    ) {
+                                        Text("Full")
                                     }
                                 }
                             }
@@ -729,4 +802,234 @@ fun PhotoEditorScreen(
             }
         )
     }
+}
+
+/**
+ * Interactive freehand & aspect-locked crop overlay with:
+ * - 4 corner handles (TL, TR, BL, BR)
+ * - 4 edge handles (L, R, T, B)
+ * - Interior drag-to-pan crop window
+ * - Live rule-of-thirds grid lines & dimmed scrim outside frame
+ */
+@Composable
+private fun InteractiveCropOverlay(
+    cropRect: CropRect,
+    frameAspect: Float,
+    lockedAspectRatio: Float?,
+    accentColor: Color,
+    onCropRectChange: (CropRect) -> Unit
+) {
+    val density = LocalDensity.current
+    val hitRadiusPx = with(density) { 28.dp.toPx() }
+    var activeHandle by remember { mutableStateOf(CropHandle.NONE) }
+    var currentRect by remember(cropRect) { mutableStateOf(cropRect) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(lockedAspectRatio, frameAspect) {
+                detectDragGestures(
+                    onDragStart = { start ->
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        val l = currentRect.left * w
+                        val t = currentRect.top * h
+                        val r = currentRect.right * w
+                        val b = currentRect.bottom * h
+
+                        val nearL = abs(start.x - l) <= hitRadiusPx
+                        val nearR = abs(start.x - r) <= hitRadiusPx
+                        val nearT = abs(start.y - t) <= hitRadiusPx
+                        val nearB = abs(start.y - b) <= hitRadiusPx
+
+                        activeHandle = when {
+                            nearL && nearT -> CropHandle.TOP_LEFT
+                            nearR && nearT -> CropHandle.TOP_RIGHT
+                            nearL && nearB -> CropHandle.BOTTOM_LEFT
+                            nearR && nearB -> CropHandle.BOTTOM_RIGHT
+                            nearL && start.y in t..b -> CropHandle.LEFT
+                            nearR && start.y in t..b -> CropHandle.RIGHT
+                            nearT && start.x in l..r -> CropHandle.TOP
+                            nearB && start.x in l..r -> CropHandle.BOTTOM
+                            start.x in l..r && start.y in t..b -> CropHandle.MOVE_INSIDE
+                            else -> CropHandle.NONE
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (activeHandle == CropHandle.NONE) return@detectDragGestures
+                        change.consume()
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        val dx = dragAmount.x / w
+                        val dy = dragAmount.y / h
+                        val next = applyCropDrag(
+                            rect = currentRect,
+                            handle = activeHandle,
+                            dx = dx,
+                            dy = dy,
+                            lockedRatio = lockedAspectRatio,
+                            frameAspect = frameAspect
+                        )
+                        currentRect = next
+                        onCropRectChange(next)
+                    },
+                    onDragEnd = { activeHandle = CropHandle.NONE },
+                    onDragCancel = { activeHandle = CropHandle.NONE }
+                )
+            }
+            .testTag("editor_crop_overlay")
+    ) {
+        CropDimOverlay(
+            cropRect = cropRect,
+            drawHandles = true,
+            accentColor = accentColor
+        )
+    }
+}
+
+@Composable
+private fun CropDimOverlay(
+    cropRect: CropRect,
+    drawHandles: Boolean,
+    accentColor: Color
+) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        val l = cropRect.left * w
+        val t = cropRect.top * h
+        val r = cropRect.right * w
+        val b = cropRect.bottom * h
+        val scrim = Color.Black.copy(alpha = 0.56f)
+
+        // Four outer dimmed strips (zero expensive clipPath allocations)
+        drawRect(scrim, topLeft = Offset.Zero, size = Size(w, t))
+        drawRect(scrim, topLeft = Offset(0f, b), size = Size(w, (h - b).coerceAtLeast(0f)))
+        drawRect(scrim, topLeft = Offset(0f, t), size = Size(l, (b - t).coerceAtLeast(0f)))
+        drawRect(scrim, topLeft = Offset(r, t), size = Size((w - r).coerceAtLeast(0f), (b - t).coerceAtLeast(0f)))
+
+        // Crisp crop border
+        drawRect(
+            color = Color.White,
+            topLeft = Offset(l, t),
+            size = Size((r - l).coerceAtLeast(1f), (b - t).coerceAtLeast(1f)),
+            style = Stroke(width = 1.6.dp.toPx())
+        )
+
+        if (drawHandles) {
+            val gridColor = Color.White.copy(alpha = 0.42f)
+            val cw = r - l
+            val ch = b - t
+            val strokeW = 1.dp.toPx()
+
+            // Rule of thirds grid lines
+            drawLine(gridColor, Offset(l + cw / 3f, t), Offset(l + cw / 3f, b), strokeWidth = strokeW)
+            drawLine(gridColor, Offset(l + 2f * cw / 3f, t), Offset(l + 2f * cw / 3f, b), strokeWidth = strokeW)
+            drawLine(gridColor, Offset(l, t + ch / 3f), Offset(r, t + ch / 3f), strokeWidth = strokeW)
+            drawLine(gridColor, Offset(l, t + 2f * ch / 3f), Offset(r, t + 2f * ch / 3f), strokeWidth = strokeW)
+
+            // Corner L-brackets
+            val arm = 22.dp.toPx().coerceAtMost(min(cw, ch) * 0.35f)
+            val thick = 4.dp.toPx()
+            val handleColor = Color.White
+
+            // TL
+            drawLine(handleColor, Offset(l, t), Offset(l + arm, t), thick, StrokeCap.Round)
+            drawLine(handleColor, Offset(l, t), Offset(l, t + arm), thick, StrokeCap.Round)
+            // TR
+            drawLine(handleColor, Offset(r, t), Offset(r - arm, t), thick, StrokeCap.Round)
+            drawLine(handleColor, Offset(r, t), Offset(r, t + arm), thick, StrokeCap.Round)
+            // BL
+            drawLine(handleColor, Offset(l, b), Offset(l + arm, b), thick, StrokeCap.Round)
+            drawLine(handleColor, Offset(l, b), Offset(l, b - arm), thick, StrokeCap.Round)
+            // BR
+            drawLine(handleColor, Offset(r, b), Offset(r - arm, b), thick, StrokeCap.Round)
+            drawLine(handleColor, Offset(r, b), Offset(r, b - arm), thick, StrokeCap.Round)
+
+            // Edge midpoint pill bars
+            val edgeArm = 18.dp.toPx().coerceAtMost(min(cw, ch) * 0.25f)
+            val midX = (l + r) / 2f
+            val midY = (t + b) / 2f
+            drawLine(accentColor, Offset(midX - edgeArm / 2f, t), Offset(midX + edgeArm / 2f, t), 3.5.dp.toPx(), StrokeCap.Round)
+            drawLine(accentColor, Offset(midX - edgeArm / 2f, b), Offset(midX + edgeArm / 2f, b), 3.5.dp.toPx(), StrokeCap.Round)
+            drawLine(accentColor, Offset(l, midY - edgeArm / 2f), Offset(l, midY + edgeArm / 2f), 3.5.dp.toPx(), StrokeCap.Round)
+            drawLine(accentColor, Offset(r, midY - edgeArm / 2f), Offset(r, midY + edgeArm / 2f), 3.5.dp.toPx(), StrokeCap.Round)
+        }
+    }
+}
+
+internal fun applyCropDrag(
+    rect: CropRect,
+    handle: CropHandle,
+    dx: Float,
+    dy: Float,
+    lockedRatio: Float?,
+    frameAspect: Float,
+    minSize: Float = 0.15f
+): CropRect {
+    if (handle == CropHandle.MOVE_INSIDE) {
+        val w = rect.width
+        val h = rect.height
+        val newL = (rect.left + dx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+        val newT = (rect.top + dy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+        return CropRect(newL, newT, newL + w, newT + h)
+    }
+
+    var l = rect.left
+    var t = rect.top
+    var r = rect.right
+    var b = rect.bottom
+
+    when (handle) {
+        CropHandle.TOP_LEFT -> {
+            l = (l + dx).coerceIn(0f, r - minSize)
+            t = (t + dy).coerceIn(0f, b - minSize)
+        }
+        CropHandle.TOP_RIGHT -> {
+            r = (r + dx).coerceIn(l + minSize, 1f)
+            t = (t + dy).coerceIn(0f, b - minSize)
+        }
+        CropHandle.BOTTOM_LEFT -> {
+            l = (l + dx).coerceIn(0f, r - minSize)
+            b = (b + dy).coerceIn(t + minSize, 1f)
+        }
+        CropHandle.BOTTOM_RIGHT -> {
+            r = (r + dx).coerceIn(l + minSize, 1f)
+            b = (b + dy).coerceIn(t + minSize, 1f)
+        }
+        CropHandle.LEFT -> l = (l + dx).coerceIn(0f, r - minSize)
+        CropHandle.RIGHT -> r = (r + dx).coerceIn(l + minSize, 1f)
+        CropHandle.TOP -> t = (t + dy).coerceIn(0f, b - minSize)
+        CropHandle.BOTTOM -> b = (b + dy).coerceIn(t + minSize, 1f)
+        else -> Unit
+    }
+
+    if (lockedRatio != null && lockedRatio > 0f && frameAspect > 0f) {
+        // Normalized box ratio: (w / h) * frameAspect = lockedRatio  =>  h = (w * frameAspect) / lockedRatio
+        val desiredH = (((r - l) * frameAspect) / lockedRatio).coerceIn(minSize, 1f)
+        val desiredW = ((desiredH * lockedRatio) / frameAspect).coerceIn(minSize, 1f)
+        when (handle) {
+            CropHandle.TOP_LEFT, CropHandle.TOP_RIGHT, CropHandle.TOP -> {
+                val fixedB = rect.bottom
+                t = (fixedB - desiredH).coerceIn(0f, fixedB - minSize)
+                if (handle == CropHandle.TOP_LEFT) l = (rect.right - desiredW).coerceIn(0f, rect.right - minSize)
+                if (handle == CropHandle.TOP_RIGHT) r = (rect.left + desiredW).coerceIn(rect.left + minSize, 1f)
+            }
+            CropHandle.BOTTOM_LEFT, CropHandle.BOTTOM_RIGHT, CropHandle.BOTTOM -> {
+                val fixedT = rect.top
+                b = (fixedT + desiredH).coerceIn(fixedT + minSize, 1f)
+                if (handle == CropHandle.BOTTOM_LEFT) l = (rect.right - desiredW).coerceIn(0f, rect.right - minSize)
+                if (handle == CropHandle.BOTTOM_RIGHT) r = (rect.left + desiredW).coerceIn(rect.left + minSize, 1f)
+            }
+            CropHandle.LEFT, CropHandle.RIGHT -> {
+                val midY = (rect.top + rect.bottom) / 2f
+                val halfH = (desiredH / 2f).coerceAtMost(min(midY, 1f - midY)).coerceAtLeast(minSize / 2f)
+                t = (midY - halfH).coerceIn(0f, 1f - minSize)
+                b = (midY + halfH).coerceIn(t + minSize, 1f)
+            }
+            else -> Unit
+        }
+    }
+
+    return CropRect(l, t, r, b).clamped(minSize = minSize)
 }

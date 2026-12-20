@@ -1,6 +1,9 @@
 package com.example
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhotoAlbum
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,11 +77,13 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,13 +95,21 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.media.AndroidMediaBridge
 import com.example.model.GalleryTab
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.example.ui.GalleryViewModel
 import com.example.ui.QuickCollectionFilter
 import com.example.ui.SecuritySheetMode
@@ -121,6 +135,7 @@ import com.example.ui.screens.PhotoEditorScreen
 import com.example.ui.screens.PhotoPreviewDialog
 import com.example.ui.screens.PhotosScreen
 import com.example.ui.screens.PrivateFolderScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.WatercolorGalleryTheme
 import com.example.ui.theme.WatercolorTheme
 import kotlin.math.abs
@@ -220,9 +235,38 @@ fun GalleryApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
 
     // Synchronous float state for glitch-free 60fps swipe lock-ring updates
     var swipeProgress by remember { mutableFloatStateOf(0f) }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.onMediaPermissionResult(showFeedback = true)
+    }
+
+    val requestMediaPermissions = {
+        try {
+            mediaPermissionLauncher.launch(AndroidMediaBridge.requiredRuntimePermissions())
+        } catch (_: Throwable) {
+            viewModel.reportError("Unable to open system permission dialog.")
+        }
+    }
+
+    val openAppSettings: () -> Unit = {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }.onFailure {
+            viewModel.reportError("Unable to open App Settings.")
+        }
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
@@ -239,6 +283,39 @@ fun GalleryApp(
             )
         } catch (t: Throwable) {
             viewModel.reportError("Unable to open the device image picker.")
+        }
+    }
+
+    // Lifecycle auto-lock for Vault + MediaStore auto-scan on resume
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_RESUME -> viewModel.onAppResumed()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Live ContentObserver watcher for newly captured camera photos & screenshots
+    val hasMediaAccess = uiState.mediaBridgeStatus?.hasAnyPermission == true
+    DisposableEffect(context, uiState.liveCameraWatcher, hasMediaAccess) {
+        if (!uiState.liveCameraWatcher || !hasMediaAccess) {
+            return@DisposableEffect onDispose {}
+        }
+        var debounceJob: Job? = null
+        val unregister = AndroidMediaBridge.registerMediaObserver(context) {
+            debounceJob?.cancel()
+            debounceJob = coroutineScope.launch {
+                delay(750L)
+                viewModel.refreshMediaStore(silent = true)
+            }
+        }
+        onDispose {
+            debounceJob?.cancel()
+            unregister()
         }
     }
 
@@ -268,6 +345,15 @@ fun GalleryApp(
         enabled = uiState.resizeExportRequest == null &&
             uiState.editingPhoto == null &&
             uiState.previewPhoto == null &&
+            uiState.isSettingsOpen
+    ) {
+        viewModel.closeSettings()
+    }
+    BackHandler(
+        enabled = uiState.resizeExportRequest == null &&
+            uiState.editingPhoto == null &&
+            uiState.previewPhoto == null &&
+            !uiState.isSettingsOpen &&
             uiState.isPrivateFolderOpen
     ) {
         viewModel.closePrivateFolder()
@@ -327,6 +413,30 @@ fun GalleryApp(
                         )
                     }
 
+                    uiState.isSettingsOpen -> {
+                        SettingsScreen(
+                            uiState = uiState,
+                            onBack = viewModel::closeSettings,
+                            onRequestMediaPermission = requestMediaPermissions,
+                            onOpenAppSettings = openAppSettings,
+                            onScanNow = { viewModel.refreshMediaStore(silent = false) },
+                            onSandboxImport = launchPicker,
+                            onToggleAutoScanResume = viewModel::setAutoScanOnResume,
+                            onToggleLiveWatcher = viewModel::setLiveCameraWatcher,
+                            onSelectAutoLockTimeout = viewModel::setVaultAutoLockTimeout,
+                            onOpenChangePin = viewModel::requestChangePin,
+                            onLockNow = viewModel::lockNow,
+                            onOpenTheme = viewModel::openThemeSheet,
+                            onSelectGridColumns = viewModel::setGridColumns,
+                            onToggleLowRam = viewModel::setLowRamMode,
+                            onSelectCacheSizeMb = viewModel::setThumbnailCacheSizeMb,
+                            onClearCache = viewModel::clearImageCache,
+                            onSelectExportPreset = viewModel::setDefaultExportPreset,
+                            onRunQualityScan = viewModel::runQualityScan,
+                            onOpenAbout = viewModel::openAboutDialog
+                        )
+                    }
+
                     uiState.isPrivateFolderOpen -> {
                         PrivateFolderScreen(
                             privatePhotos = uiState.privatePhotos,
@@ -368,6 +478,7 @@ fun GalleryApp(
                                                 onOpenSandboxImport = launchPicker,
                                                 onOpenAutoScanStatus = viewModel::openMediaBridgeSheet,
                                                 onOpenLockedFolder = viewModel::requestPrivateFolderAccess,
+                                                onOpenSettings = viewModel::openSettings,
                                                 onOpenTheme = viewModel::openThemeSheet,
                                                 onOpenSecurity = viewModel::openSecurityMenuSheet,
                                                 onOpenGridLayout = viewModel::openGridLayoutSheet,
@@ -464,8 +575,7 @@ fun GalleryApp(
                                                                         onAddSelectionBatch = viewModel::addPhotosToSelection,
                                                                         onClearSelection = viewModel::clearSelection,
                                                                         onLockSelected = { ids ->
-                                                                            viewModel.setPhotosPrivate(ids, makePrivate = true)
-                                                                            viewModel.clearSelection()
+                                                                            viewModel.lockSelectedPhotos(ids)
                                                                         },
                                                                         onDeleteSelected = viewModel::deletePhotos,
                                                                         onExportSelected = { photo ->
@@ -474,7 +584,6 @@ fun GalleryApp(
                                                                         },
                                                                         onOpenSandboxImport = launchPicker,
                                                                         onPhotoClick = { viewModel.openPreview(it.id) },
-                                                                        headerSubtitle = "${uiState.visiblePhotos.size} photos • Hold to select • Swipe bar → Lock",
                                                                         contentPadding = bottomPad
                                                                     )
                                                                 }
@@ -505,8 +614,7 @@ fun GalleryApp(
                                                                             onAddSelectionBatch = viewModel::addPhotosToSelection,
                                                                             onClearSelection = viewModel::clearSelection,
                                                                             onLockSelected = { ids ->
-                                                                                viewModel.setPhotosPrivate(ids, makePrivate = true)
-                                                                                viewModel.clearSelection()
+                                                                                viewModel.lockSelectedPhotos(ids)
                                                                             },
                                                                             onDeleteSelected = viewModel::deletePhotos,
                                                                             onExportSelected = { photo ->
@@ -570,8 +678,7 @@ fun GalleryApp(
                                                                             onAddSelectionBatch = viewModel::addPhotosToSelection,
                                                                             onClearSelection = viewModel::clearSelection,
                                                                             onLockSelected = { ids ->
-                                                                                viewModel.setPhotosPrivate(ids, makePrivate = true)
-                                                                                viewModel.clearSelection()
+                                                                                viewModel.lockSelectedPhotos(ids)
                                                                             },
                                                                             onDeleteSelected = viewModel::deletePhotos,
                                                                             onExportSelected = { photo ->
@@ -681,11 +788,16 @@ fun GalleryApp(
                 if (uiState.isAboutDialogOpen) {
                     AboutGalleryDialog(onDismiss = viewModel::closeAboutDialog)
                 }
-                if (uiState.isMediaBridgeSheetOpen) {
+                if (uiState.isMediaBridgeSheetOpen || uiState.showMediaPermissionPrompt) {
                     MediaBridgeOnboardingSheet(
                         status = uiState.mediaBridgeStatus,
+                        onRequestPermission = requestMediaPermissions,
+                        onOpenAppSettings = openAppSettings,
                         onSandboxImport = launchPicker,
-                        onDismiss = viewModel::closeMediaBridgeSheet
+                        onDismiss = {
+                            if (uiState.showMediaPermissionPrompt) viewModel.dismissMediaPermissionPrompt()
+                            viewModel.closeMediaBridgeSheet()
+                        }
                     )
                 }
 
@@ -712,6 +824,7 @@ fun GalleryApp(
                         photo = resizePhoto,
                         edits = resizeReq.edits,
                         isExporting = uiState.isExporting,
+                        defaultPreset = uiState.defaultExportPreset,
                         onExport = { maxDim, quality ->
                             viewModel.exportEditedCopy(
                                 photoId = resizePhoto.id,
@@ -878,6 +991,7 @@ private fun GalleryTopBar(
     onOpenSandboxImport: () -> Unit,
     onOpenAutoScanStatus: () -> Unit,
     onOpenLockedFolder: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenTheme: () -> Unit,
     onOpenSecurity: () -> Unit,
     onOpenGridLayout: () -> Unit,
@@ -1058,6 +1172,22 @@ private fun GalleryTopBar(
                             onOpenAutoScanStatus()
                         },
                         modifier = Modifier.testTag("menu_item_auto_scan")
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text("Settings", color = tokens.inkPrimary, style = MaterialTheme.typography.bodyLarge)
+                                Text("Permissions, auto-lock & cleanup", color = tokens.inkSecondary, style = MaterialTheme.typography.labelSmall)
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Settings, contentDescription = null, tint = tokens.primaryTextColor)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenSettings()
+                        },
+                        modifier = Modifier.testTag("menu_item_settings")
                     )
                     DropdownMenuItem(
                         text = { Text("About Gallery", color = tokens.inkPrimary, style = MaterialTheme.typography.bodyLarge) },

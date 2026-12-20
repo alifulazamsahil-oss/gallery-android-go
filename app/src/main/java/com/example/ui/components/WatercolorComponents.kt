@@ -316,6 +316,7 @@ fun GalleryPhotoImage(
                 if (id != 0) id else null
             }
             is PhotoSource.LocalFile -> File(src.path)
+            is PhotoSource.MediaStoreUri -> android.net.Uri.parse(src.uriString)
         }
     }
 

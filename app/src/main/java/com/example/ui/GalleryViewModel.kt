@@ -10,14 +10,19 @@ import com.example.data.GalleryRepository
 import com.example.data.SecurityManager
 import com.example.media.AndroidMediaBridge
 import com.example.media.MediaBridgeStatus
+import com.example.media.QualityScanReport
 import com.example.model.AlbumItem
+import com.example.model.ExportPreset
 import com.example.model.GalleryTab
 import com.example.model.PhotoEditState
 import com.example.model.PhotoItem
 import com.example.model.TransparencyMode
+import com.example.model.VaultAutoLockTimeout
 import com.example.model.WatercolorPreset
 import com.example.model.WatercolorThemeConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,22 +61,34 @@ enum class SecuritySheetMode {
 data class GalleryUiState(
     val isLoading: Boolean = true,
     val isImporting: Boolean = false,
+    val isScanningMedia: Boolean = false,
     val isExporting: Boolean = false,
+    val isQualityScanning: Boolean = false,
     val selectedTab: GalleryTab = GalleryTab.PHOTOS,
     val photos: List<PhotoItem> = emptyList(),
     val albums: List<AlbumItem> = emptyList(),
     val themeConfig: WatercolorThemeConfig = WatercolorThemeConfig(),
     val isThemeSheetOpen: Boolean = false,
+    val isSettingsOpen: Boolean = false,
     val gridColumns: Int = 3,
     val lowRamMode: Boolean = false,
+    val vaultAutoLockTimeout: VaultAutoLockTimeout = VaultAutoLockTimeout.IMMEDIATE,
+    val autoScanOnResume: Boolean = true,
+    val liveCameraWatcher: Boolean = true,
+    val defaultExportPreset: ExportPreset = ExportPreset.WHATSAPP,
+    val thumbnailCacheSizeMb: Int = 32,
     val storageFootprintLabel: String = "0 KB",
+    val cacheFootprintLabel: String = "0 KB",
     val isGridLayoutSheetOpen: Boolean = false,
     val isStorageSheetOpen: Boolean = false,
     val isSecurityMenuSheetOpen: Boolean = false,
     val isMediaBridgeSheetOpen: Boolean = false,
+    val showMediaPermissionPrompt: Boolean = false,
     val isAboutDialogOpen: Boolean = false,
     val mediaBridgeStatus: MediaBridgeStatus? = null,
+    val qualityScanReport: QualityScanReport? = null,
     val selectedPhotoIds: Set<String> = emptySet(),
+    val pendingLockPhotoIds: Set<String> = emptySet(),
     val activeAlbumId: String? = null,
     val activeQuickFilter: QuickCollectionFilter? = null,
     val previewPhotoId: String? = null,
@@ -146,10 +163,10 @@ data class GalleryUiState(
 
 /**
  * Clean MVVM state store for Gallery:
- * - Responsive catalog & zero-permission imports
- * - Live persisted watercolor theme config
- * - Salted SHA-256 PIN auth state & Private Folder vault
- * - Non-destructive edit recipes & safe image export
+ * - Real MediaStore Images + Videos auto-scan & ContentObserver refresh
+ * - Live persisted watercolor theme config & Android Go settings
+ * - Multi-select batch lock to Vault + lifecycle/timeout auto-lock
+ * - Non-destructive edit recipes (including freehand CropRect) & safe export
  */
 class GalleryViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -158,6 +175,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiState = MutableStateFlow(GalleryUiState())
     val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
+
+    private var vaultAutoLockJob: Job? = null
+    private var mediaRefreshJob: Job? = null
+    private var backgroundedAtMillis: Long = 0L
+    private var vaultLeftAtMillis: Long = 0L
 
     init {
         loadCatalog()
@@ -172,8 +194,18 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val showFirstLaunch = security.shouldShowFirstLaunchSetup()
                 val savedCols = repository.loadGridColumns()
                 val savedLowRam = repository.loadLowRamMode()
+                val savedAutoLock = repository.loadVaultAutoLockTimeout()
+                val savedAutoScan = repository.loadAutoScanOnResume()
+                val savedLiveWatcher = repository.loadLiveCameraWatcher()
+                val savedExportPreset = repository.loadDefaultExportPreset()
+                val savedCacheMb = repository.loadThumbnailCacheSizeMb()
                 val footprint = repository.computeStorageFootprintLabel()
+                val cacheFootprint = repository.computeCacheFootprintLabel()
                 val bridgeStatus = AndroidMediaBridge.inspectStatus(getApplication())
+                val shouldPromptPermission = bridgeStatus.isPermissionDeclaredInManifest &&
+                    !bridgeStatus.hasAnyPermission &&
+                    !repository.hasPromptedMediaPermission()
+
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -182,17 +214,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         themeConfig = snapshot.themeConfig,
                         gridColumns = savedCols,
                         lowRamMode = savedLowRam,
+                        vaultAutoLockTimeout = savedAutoLock,
+                        autoScanOnResume = savedAutoScan,
+                        liveCameraWatcher = savedLiveWatcher,
+                        defaultExportPreset = savedExportPreset,
+                        thumbnailCacheSizeMb = savedCacheMb,
                         storageFootprintLabel = footprint,
+                        cacheFootprintLabel = cacheFootprint,
                         mediaBridgeStatus = bridgeStatus,
+                        showMediaPermissionPrompt = shouldPromptPermission,
                         hasPinConfigured = hasPin,
                         isAppLocked = hasPin,
-                        securitySheetMode = if (showFirstLaunch) {
+                        securitySheetMode = if (showFirstLaunch && !shouldPromptPermission) {
                             SecuritySheetMode.FIRST_LAUNCH_SETUP
                         } else {
                             SecuritySheetMode.NONE
                         },
                         errorMessage = null
                     )
+                }
+
+                if (bridgeStatus.hasAnyPermission) {
+                    refreshMediaStore(silent = true)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -202,6 +245,237 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         isLoading = false,
                         errorMessage = t.localizedMessage ?: "Unable to load gallery items."
                     )
+                }
+            }
+        }
+    }
+
+    // --- Real Media Permissions & Auto-Scan ---
+
+    fun onMediaPermissionResult(showFeedback: Boolean = true) {
+        repository.markMediaPermissionPrompted()
+        val status = AndroidMediaBridge.inspectStatus(getApplication())
+        val shouldShowPinOnboarding = security.shouldShowFirstLaunchSetup()
+        _uiState.update {
+            it.copy(
+                mediaBridgeStatus = status,
+                showMediaPermissionPrompt = false,
+                securitySheetMode = if (it.securitySheetMode == SecuritySheetMode.NONE && shouldShowPinOnboarding) {
+                    SecuritySheetMode.FIRST_LAUNCH_SETUP
+                } else {
+                    it.securitySheetMode
+                },
+                statusMessage = if (showFeedback) {
+                    when {
+                        status.hasFullAccess -> "Media access granted — scanning device folders"
+                        status.hasPartialAccess -> "Selected media access granted"
+                        else -> "Media permission denied. Grant anytime in Settings."
+                    }
+                } else {
+                    it.statusMessage
+                }
+            )
+        }
+        if (status.hasAnyPermission) {
+            refreshMediaStore(silent = false)
+        }
+    }
+
+    fun openMediaPermissionPrompt() {
+        val status = AndroidMediaBridge.inspectStatus(getApplication())
+        _uiState.update {
+            it.copy(
+                mediaBridgeStatus = status,
+                showMediaPermissionPrompt = true
+            )
+        }
+    }
+
+    fun dismissMediaPermissionPrompt() {
+        repository.markMediaPermissionPrompted()
+        val shouldShowPin = security.shouldShowFirstLaunchSetup()
+        _uiState.update {
+            it.copy(
+                showMediaPermissionPrompt = false,
+                securitySheetMode = if (it.securitySheetMode == SecuritySheetMode.NONE && shouldShowPin) {
+                    SecuritySheetMode.FIRST_LAUNCH_SETUP
+                } else {
+                    it.securitySheetMode
+                }
+            )
+        }
+    }
+
+    fun refreshMediaStore(silent: Boolean = false) {
+        if (mediaRefreshJob?.isActive == true) return
+        mediaRefreshJob = viewModelScope.launch {
+            val status = AndroidMediaBridge.inspectStatus(getApplication())
+            if (!status.hasAnyPermission) {
+                _uiState.update { it.copy(mediaBridgeStatus = status, isScanningMedia = false) }
+                return@launch
+            }
+            if (!silent) {
+                _uiState.update { it.copy(isScanningMedia = true) }
+            }
+            try {
+                val scanned = AndroidMediaBridge.scanDeviceMediaIfPermitted(getApplication(), limit = 200)
+                val current = _uiState.value.photos
+                val existingById = current.associateBy { it.id }
+
+                // Merge scanned MediaStore items while preserving Vault/favorite/album/edit flags
+                val mergedScanned = scanned.map { fresh ->
+                    val existing = existingById[fresh.id]
+                    if (existing != null) {
+                        fresh.copy(
+                            albumId = existing.albumId,
+                            isFavorite = existing.isFavorite,
+                            isPrivate = existing.isPrivate,
+                            edits = existing.edits
+                        )
+                    } else {
+                        fresh
+                    }
+                }
+                val scannedIds = scanned.map { it.id }.toSet()
+                val localOrBundled = current.filterNot { it.id in scannedIds }
+                val combined = (mergedScanned + localOrBundled)
+                    .distinctBy { it.id }
+                    .sortedByDescending { it.timestampMillis }
+
+                val updatedStatus = status.copy(
+                    imageCount = scanned.count { it.mediaKind == com.example.model.MediaKind.IMAGE },
+                    videoCount = scanned.count { it.mediaKind == com.example.model.MediaKind.VIDEO }
+                )
+
+                val newCount = scanned.count { it.id !in existingById }
+                _uiState.update {
+                    it.copy(
+                        isScanningMedia = false,
+                        photos = combined,
+                        mediaBridgeStatus = updatedStatus,
+                        statusMessage = when {
+                            !silent && scanned.isEmpty() -> "No device photos or videos found"
+                            !silent && newCount > 0 -> "Indexed $newCount new ${if (newCount == 1) "item" else "items"}"
+                            !silent -> "Gallery is up to date (${scanned.size} device items)"
+                            newCount > 0 -> "Detected $newCount new ${if (newCount == 1) "item" else "items"}"
+                            else -> it.statusMessage
+                        }
+                    )
+                }
+                if (combined != current) {
+                    repository.saveCatalog(combined, _uiState.value.albums)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(isScanningMedia = false) }
+            }
+        }
+    }
+
+    fun runQualityScan() {
+        if (_uiState.value.isQualityScanning) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isQualityScanning = true) }
+            try {
+                val report = AndroidMediaBridge.runQualityScan(getApplication(), _uiState.value.photos)
+                _uiState.update {
+                    it.copy(
+                        isQualityScanning = false,
+                        qualityScanReport = report,
+                        statusMessage = report.summary
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isQualityScanning = false,
+                        errorMessage = "Could not finish duplicate & blur scan."
+                    )
+                }
+            }
+        }
+    }
+
+    // --- App Lifecycle & Vault Auto-Lock ---
+
+    fun onAppBackgrounded() {
+        backgroundedAtMillis = System.currentTimeMillis()
+        val state = _uiState.value
+        if (state.hasPinConfigured &&
+            state.vaultAutoLockTimeout == VaultAutoLockTimeout.IMMEDIATE &&
+            (!state.isAppLocked || state.isPrivateFolderOpen)
+        ) {
+            vaultAutoLockJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    isAppLocked = true,
+                    isPrivateFolderOpen = false,
+                    previewPhotoId = null
+                )
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        val now = System.currentTimeMillis()
+        val state = _uiState.value
+        val status = AndroidMediaBridge.inspectStatus(getApplication())
+
+        var shouldLock = false
+        if (state.hasPinConfigured && (!state.isAppLocked || state.isPrivateFolderOpen)) {
+            val timeoutMs = state.vaultAutoLockTimeout.timeoutMillis
+            val lastExit = maxOf(backgroundedAtMillis, vaultLeftAtMillis)
+            if (lastExit > 0L && (now - lastExit) >= timeoutMs) {
+                shouldLock = true
+            }
+        }
+        backgroundedAtMillis = 0L
+
+        if (shouldLock) {
+            vaultAutoLockJob?.cancel()
+            vaultLeftAtMillis = 0L
+            _uiState.update {
+                it.copy(
+                    isAppLocked = true,
+                    isPrivateFolderOpen = false,
+                    previewPhotoId = null,
+                    mediaBridgeStatus = status,
+                    statusMessage = "Vault auto-locked"
+                )
+            }
+        } else {
+            _uiState.update { it.copy(mediaBridgeStatus = status) }
+        }
+
+        if (state.autoScanOnResume && status.hasAnyPermission) {
+            refreshMediaStore(silent = true)
+        }
+    }
+
+    private fun scheduleVaultAutoLockIfNeeded() {
+        vaultAutoLockJob?.cancel()
+        val state = _uiState.value
+        if (!state.hasPinConfigured || state.isAppLocked) return
+        val timeout = state.vaultAutoLockTimeout
+        if (timeout == VaultAutoLockTimeout.IMMEDIATE) {
+            _uiState.update {
+                it.copy(isAppLocked = true, isPrivateFolderOpen = false, previewPhotoId = null)
+            }
+        } else {
+            vaultLeftAtMillis = System.currentTimeMillis()
+            vaultAutoLockJob = viewModelScope.launch {
+                delay(timeout.timeoutMillis)
+                if (!_uiState.value.isPrivateFolderOpen && _uiState.value.hasPinConfigured) {
+                    _uiState.update {
+                        it.copy(
+                            isAppLocked = true,
+                            previewPhotoId = null,
+                            statusMessage = "Vault auto-locked after ${timeout.shortLabel}"
+                        )
+                    }
                 }
             }
         }
@@ -247,6 +521,56 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(selectedPhotoIds = emptySet()) }
     }
 
+    /**
+     * Moves ALL selected photos into the Private Folder/Vault in a single atomic operation.
+     * - If no PIN exists yet, stashes [photoIds] and prompts PIN setup first; once saved,
+     *   every stashed photo is moved into the Vault and locked automatically.
+     * - Always clears selection and re-locks the Vault so newly hidden photos disappear immediately.
+     */
+    fun lockSelectedPhotos(photoIds: Set<String>) {
+        if (photoIds.isEmpty()) return
+        if (!security.hasPin()) {
+            _uiState.update {
+                it.copy(
+                    pendingLockPhotoIds = photoIds,
+                    securitySheetMode = SecuritySheetMode.SETUP_FOR_PRIVATE_FOLDER,
+                    securityError = null
+                )
+            }
+            return
+        }
+        movePhotosToVaultAndLock(photoIds)
+    }
+
+    private fun movePhotosToVaultAndLock(photoIds: Set<String>) {
+        if (photoIds.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val updated = _uiState.value.photos.map { photo ->
+                    if (photo.id in photoIds) photo.copy(isPrivate = true) else photo
+                }
+                val movedCount = updated.count { it.id in photoIds && it.isPrivate }
+                vaultAutoLockJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        photos = updated,
+                        selectedPhotoIds = emptySet(),
+                        pendingLockPhotoIds = emptySet(),
+                        previewPhotoId = if (it.previewPhotoId in photoIds) null else it.previewPhotoId,
+                        isPrivateFolderOpen = false,
+                        isAppLocked = true,
+                        statusMessage = "Locked $movedCount ${if (movedCount == 1) "photo" else "photos"} in Vault"
+                    )
+                }
+                repository.saveCatalog(updated, _uiState.value.albums)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(errorMessage = "Could not move selected photos to Vault.") }
+            }
+        }
+    }
+
     fun deletePhotos(photoIds: Set<String>) {
         if (photoIds.isEmpty()) return
         viewModelScope.launch {
@@ -267,7 +591,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(remaining, _uiState.value.albums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not delete selected photos.") }
             }
         }
@@ -280,6 +604,24 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeMediaBridgeSheet() {
         _uiState.update { it.copy(isMediaBridgeSheetOpen = false) }
+    }
+
+    fun openSettings() {
+        val status = AndroidMediaBridge.inspectStatus(getApplication())
+        val footprint = repository.computeStorageFootprintLabel()
+        val cacheSize = repository.computeCacheFootprintLabel()
+        _uiState.update {
+            it.copy(
+                isSettingsOpen = true,
+                mediaBridgeStatus = status,
+                storageFootprintLabel = footprint,
+                cacheFootprintLabel = cacheSize
+            )
+        }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(isSettingsOpen = false) }
     }
 
     fun openQuickFilter(filter: QuickCollectionFilter) {
@@ -319,7 +661,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(_uiState.value.photos, updatedAlbums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not create album.") }
             }
         }
@@ -342,7 +684,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(_uiState.value.photos, updatedAlbums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not rename album.") }
             }
         }
@@ -368,7 +710,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(updatedPhotos, _uiState.value.albums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not assign photos.") }
             }
         }
@@ -413,7 +755,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(updated, _uiState.value.albums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not update favorite status.") }
             }
         }
@@ -434,6 +776,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (imported.isNotEmpty()) {
                     val merged = imported + _uiState.value.photos
                     repository.saveCatalog(merged, _uiState.value.albums)
+                    val footprint = repository.computeStorageFootprintLabel()
                     val msg = buildString {
                         append("Added ${imported.size} ")
                         append(if (imported.size == 1) "photo" else "photos")
@@ -443,6 +786,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         it.copy(
                             isImporting = false,
                             photos = merged,
+                            storageFootprintLabel = footprint,
                             selectedTab = if (targetAlbum == null) GalleryTab.PHOTOS else it.selectedTab,
                             statusMessage = msg
                         )
@@ -487,7 +831,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(updated, _uiState.value.albums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not save edit recipe.") }
             }
         }
@@ -496,8 +840,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun exportEditedCopy(
         photoId: String,
         edits: PhotoEditState,
-        maxDimension: Int = 1800,
-        jpegQuality: Int = 90
+        maxDimension: Int = _uiState.value.defaultExportPreset.maxDimension,
+        jpegQuality: Int = _uiState.value.defaultExportPreset.defaultQuality
     ) {
         val target = _uiState.value.photos.find { it.id == photoId } ?: return
         viewModelScope.launch {
@@ -512,10 +856,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 if (copy != null) {
                     val updated = listOf(copy) + _uiState.value.photos
                     repository.saveCatalog(updated, _uiState.value.albums)
+                    val footprint = repository.computeStorageFootprintLabel()
                     _uiState.update {
                         it.copy(
                             isExporting = false,
                             photos = updated,
+                            storageFootprintLabel = footprint,
                             editingPhotoId = null,
                             previewPhotoId = copy.id,
                             statusMessage = "Exported copy (${copy.width}×${copy.height}, ${copy.sizeLabel})"
@@ -564,6 +910,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             else -> {
+                vaultAutoLockJob?.cancel()
+                vaultLeftAtMillis = 0L
                 _uiState.update { it.copy(isPrivateFolderOpen = true) }
             }
         }
@@ -571,21 +919,31 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun closePrivateFolder() {
         _uiState.update { it.copy(isPrivateFolderOpen = false, previewPhotoId = null) }
+        scheduleVaultAutoLockIfNeeded()
     }
 
     fun setPhotosPrivate(photoIds: Set<String>, makePrivate: Boolean) {
         if (photoIds.isEmpty()) return
+        if (makePrivate && !security.hasPin()) {
+            lockSelectedPhotos(photoIds)
+            return
+        }
         viewModelScope.launch {
             try {
                 val updated = _uiState.value.photos.map { photo ->
                     if (photo.id in photoIds) photo.copy(isPrivate = makePrivate) else photo
                 }
+                val isCurrentlyInVault = _uiState.value.isPrivateFolderOpen
+                val autoLockNow = makePrivate && !isCurrentlyInVault
+                if (autoLockNow) vaultAutoLockJob?.cancel()
                 _uiState.update {
                     it.copy(
                         photos = updated,
+                        selectedPhotoIds = emptySet(),
                         previewPhotoId = if (it.previewPhotoId in photoIds) null else it.previewPhotoId,
+                        isAppLocked = if (autoLockNow) true else it.isAppLocked,
                         statusMessage = if (makePrivate) {
-                            "Moved ${photoIds.size} ${if (photoIds.size == 1) "photo" else "photos"} to Private Folder"
+                            "Locked ${photoIds.size} ${if (photoIds.size == 1) "photo" else "photos"} in Vault"
                         } else {
                             "Restored ${photoIds.size} ${if (photoIds.size == 1) "photo" else "photos"} to Photos"
                         }
@@ -594,7 +952,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveCatalog(updated, _uiState.value.albums)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _uiState.update { it.copy(errorMessage = "Could not update photo privacy.") }
             }
         }
@@ -640,33 +998,48 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             openSetupPinSheet()
             return
         }
+        vaultAutoLockJob?.cancel()
+        vaultLeftAtMillis = 0L
         _uiState.update {
             it.copy(
                 isAppLocked = true,
                 isPrivateFolderOpen = false,
                 previewPhotoId = null,
-                statusMessage = "Private Folder locked"
+                statusMessage = "Vault locked"
             )
         }
     }
 
     fun saveNewPin(pin: String) {
         val currentMode = _uiState.value.securitySheetMode
+        val pendingIds = _uiState.value.pendingLockPhotoIds
         try {
             security.setPin(pin)
-            _uiState.update {
-                it.copy(
-                    hasPinConfigured = true,
-                    isAppLocked = false,
-                    isPrivateFolderOpen = currentMode == SecuritySheetMode.SETUP_FOR_PRIVATE_FOLDER || it.isPrivateFolderOpen,
-                    securitySheetMode = SecuritySheetMode.NONE,
-                    securityError = null,
-                    statusMessage = if (currentMode == SecuritySheetMode.CHANGE_PIN_INPUT) {
-                        "PIN updated securely"
-                    } else {
-                        "PIN saved (salted SHA-256 hash)"
-                    }
-                )
+            if (pendingIds.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        hasPinConfigured = true,
+                        securitySheetMode = SecuritySheetMode.NONE,
+                        securityError = null
+                    )
+                }
+                movePhotosToVaultAndLock(pendingIds)
+            } else {
+                vaultAutoLockJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        hasPinConfigured = true,
+                        isAppLocked = false,
+                        isPrivateFolderOpen = currentMode == SecuritySheetMode.SETUP_FOR_PRIVATE_FOLDER || it.isPrivateFolderOpen,
+                        securitySheetMode = SecuritySheetMode.NONE,
+                        securityError = null,
+                        statusMessage = if (currentMode == SecuritySheetMode.CHANGE_PIN_INPUT) {
+                            "PIN updated securely"
+                        } else {
+                            "PIN saved (salted SHA-256 hash)"
+                        }
+                    )
+                }
             }
         } catch (t: Throwable) {
             _uiState.update {
@@ -678,6 +1051,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun verifyPin(input: String) {
         val mode = _uiState.value.securitySheetMode
         if (security.verifyPin(input)) {
+            vaultAutoLockJob?.cancel()
+            vaultLeftAtMillis = 0L
             when (mode) {
                 SecuritySheetMode.VERIFY_FOR_PRIVATE_FOLDER -> {
                     _uiState.update {
@@ -726,6 +1101,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         _uiState.update {
             it.copy(
+                pendingLockPhotoIds = emptySet(),
                 securitySheetMode = SecuritySheetMode.NONE,
                 securityError = null
             )
@@ -790,7 +1166,53 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(statusMessage = "Theme reset to Morning Wash (Light)") }
     }
 
-    // --- Three-Dot Overflow Menu Utility Actions ---
+    // --- Settings & Performance Controls ---
+
+    fun setVaultAutoLockTimeout(timeout: VaultAutoLockTimeout) {
+        repository.saveVaultAutoLockTimeout(timeout)
+        _uiState.update {
+            it.copy(
+                vaultAutoLockTimeout = timeout,
+                statusMessage = "Vault auto-lock: ${timeout.label}"
+            )
+        }
+    }
+
+    fun setAutoScanOnResume(enabled: Boolean) {
+        repository.saveAutoScanOnResume(enabled)
+        _uiState.update { it.copy(autoScanOnResume = enabled) }
+    }
+
+    fun setLiveCameraWatcher(enabled: Boolean) {
+        repository.saveLiveCameraWatcher(enabled)
+        _uiState.update {
+            it.copy(
+                liveCameraWatcher = enabled,
+                statusMessage = if (enabled) "Live camera folder watcher enabled" else "Live camera watcher paused"
+            )
+        }
+    }
+
+    fun setDefaultExportPreset(preset: ExportPreset) {
+        repository.saveDefaultExportPreset(preset)
+        _uiState.update {
+            it.copy(
+                defaultExportPreset = preset,
+                statusMessage = "Default export preset: ${preset.label}"
+            )
+        }
+    }
+
+    fun setThumbnailCacheSizeMb(sizeMb: Int) {
+        val safe = sizeMb.coerceIn(16, 128)
+        repository.saveThumbnailCacheSizeMb(safe)
+        _uiState.update {
+            it.copy(
+                thumbnailCacheSizeMb = safe,
+                statusMessage = "Thumbnail cache cap set to $safe MB"
+            )
+        }
+    }
 
     fun openGridLayoutSheet() {
         _uiState.update { it.copy(isGridLayoutSheetOpen = true) }
@@ -813,7 +1235,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun openStorageSheet() {
         val footprint = repository.computeStorageFootprintLabel()
-        _uiState.update { it.copy(isStorageSheetOpen = true, storageFootprintLabel = footprint) }
+        val cacheSize = repository.computeCacheFootprintLabel()
+        _uiState.update {
+            it.copy(
+                isStorageSheetOpen = true,
+                storageFootprintLabel = footprint,
+                cacheFootprintLabel = cacheSize
+            )
+        }
     }
 
     fun closeStorageSheet() {
@@ -839,9 +1268,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 loader.diskCache?.clear()
             }
             val footprint = repository.computeStorageFootprintLabel()
+            val cacheSize = repository.computeCacheFootprintLabel()
             _uiState.update {
                 it.copy(
                     storageFootprintLabel = footprint,
+                    cacheFootprintLabel = cacheSize,
                     statusMessage = "Thumbnail cache cleared"
                 )
             }
@@ -868,7 +1299,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(themeConfig = config) }
         try {
             repository.saveThemeConfig(config)
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             _uiState.update { it.copy(errorMessage = "Could not persist theme settings.") }
         }
     }
@@ -883,5 +1314,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun consumeStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    override fun onCleared() {
+        vaultAutoLockJob?.cancel()
+        mediaRefreshJob?.cancel()
+        super.onCleared()
     }
 }

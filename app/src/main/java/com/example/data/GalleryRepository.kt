@@ -11,7 +11,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.example.model.AlbumItem
 import com.example.model.CropAspect
+import com.example.model.CropRect
 import com.example.model.DrawStroke
+import com.example.model.ExportPreset
+import com.example.model.MediaKind
 import com.example.model.NormalizedPoint
 import com.example.model.PhotoEditState
 import com.example.model.PhotoFilter
@@ -19,6 +22,7 @@ import com.example.model.PhotoItem
 import com.example.model.PhotoSource
 import com.example.model.TextStamp
 import com.example.model.TransparencyMode
+import com.example.model.VaultAutoLockTimeout
 import com.example.model.WatercolorPreset
 import com.example.model.WatercolorThemeConfig
 import com.example.util.ImageEditRenderer
@@ -94,11 +98,62 @@ class GalleryRepository(private val context: Context) {
         themePrefs.edit().putBoolean(KEY_LOW_RAM_MODE, enabled).apply()
     }
 
+    fun loadVaultAutoLockTimeout(): VaultAutoLockTimeout {
+        val raw = themePrefs.getString(KEY_VAULT_AUTO_LOCK, VaultAutoLockTimeout.IMMEDIATE.name)
+        return runCatching { VaultAutoLockTimeout.valueOf(raw ?: "") }
+            .getOrDefault(VaultAutoLockTimeout.IMMEDIATE)
+    }
+
+    fun saveVaultAutoLockTimeout(timeout: VaultAutoLockTimeout) {
+        themePrefs.edit().putString(KEY_VAULT_AUTO_LOCK, timeout.name).apply()
+    }
+
+    fun loadAutoScanOnResume(): Boolean = themePrefs.getBoolean(KEY_AUTO_SCAN_RESUME, true)
+
+    fun saveAutoScanOnResume(enabled: Boolean) {
+        themePrefs.edit().putBoolean(KEY_AUTO_SCAN_RESUME, enabled).apply()
+    }
+
+    fun loadLiveCameraWatcher(): Boolean = themePrefs.getBoolean(KEY_LIVE_WATCHER, true)
+
+    fun saveLiveCameraWatcher(enabled: Boolean) {
+        themePrefs.edit().putBoolean(KEY_LIVE_WATCHER, enabled).apply()
+    }
+
+    fun loadDefaultExportPreset(): ExportPreset {
+        val raw = themePrefs.getString(KEY_DEFAULT_EXPORT_PRESET, ExportPreset.WHATSAPP.name)
+        return runCatching { ExportPreset.valueOf(raw ?: "") }
+            .getOrDefault(ExportPreset.WHATSAPP)
+    }
+
+    fun saveDefaultExportPreset(preset: ExportPreset) {
+        themePrefs.edit().putString(KEY_DEFAULT_EXPORT_PRESET, preset.name).apply()
+    }
+
+    fun loadThumbnailCacheSizeMb(): Int = themePrefs.getInt(KEY_CACHE_SIZE_MB, 32).coerceIn(16, 128)
+
+    fun saveThumbnailCacheSizeMb(sizeMb: Int) {
+        themePrefs.edit().putInt(KEY_CACHE_SIZE_MB, sizeMb.coerceIn(16, 128)).apply()
+    }
+
+    fun hasPromptedMediaPermission(): Boolean = themePrefs.getBoolean(KEY_PROMPTED_MEDIA_PERM, false)
+
+    fun markMediaPermissionPrompted() {
+        themePrefs.edit().putBoolean(KEY_PROMPTED_MEDIA_PERM, true).apply()
+    }
+
     fun computeStorageFootprintLabel(): String {
-        val totalBytes = runCatching {
+        val photosBytes = runCatching {
             photosDir.listFiles()?.sumOf { it.length() } ?: 0L
         }.getOrDefault(0L)
-        return formatSizeKb((totalBytes / 1024L).coerceAtLeast(0L))
+        return formatSizeKb((photosBytes / 1024L).coerceAtLeast(0L))
+    }
+
+    fun computeCacheFootprintLabel(): String {
+        val cacheBytes = runCatching {
+            context.cacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+        return formatSizeKb((cacheBytes / 1024L).coerceAtLeast(0L))
     }
 
     suspend fun saveCatalog(photos: List<PhotoItem>, albums: List<AlbumItem>) = withContext(Dispatchers.IO) {
@@ -277,10 +332,10 @@ class GalleryRepository(private val context: Context) {
                 val photos = buildList {
                     for (i in 0 until photosJson.length()) {
                         val item = photosJson.getJSONObject(i).toPhotoItem()
-                        if (item.source is PhotoSource.BundledDrawable ||
-                            (item.source is PhotoSource.LocalFile && File(item.source.path).exists())
-                        ) {
-                            add(item)
+                        when (item.source) {
+                            is PhotoSource.BundledDrawable -> add(item)
+                            is PhotoSource.LocalFile -> if (File(item.source.path).exists()) add(item)
+                            is PhotoSource.MediaStoreUri -> add(item)
                         }
                     }
                 }
@@ -391,6 +446,8 @@ class GalleryRepository(private val context: Context) {
         put("isPrivate", isPrivate)
         put("isEditedCopy", isEditedCopy)
         put("sizeLabel", sizeLabel)
+        put("mediaKind", mediaKind.name)
+        put("durationMillis", durationMillis)
         when (val src = source) {
             is PhotoSource.BundledDrawable -> {
                 put("sourceType", "drawable")
@@ -400,16 +457,23 @@ class GalleryRepository(private val context: Context) {
                 put("sourceType", "file")
                 put("sourceVal", src.path)
             }
+            is PhotoSource.MediaStoreUri -> {
+                put("sourceType", if (src.isVideo) "ms_video" else "ms_image")
+                put("sourceVal", src.uriString)
+            }
         }
         put("edits", edits.toJson())
     }
 
     private fun JSONObject.toPhotoItem(): PhotoItem {
-        val src = if (optString("sourceType") == "file") {
-            PhotoSource.LocalFile(getString("sourceVal"))
-        } else {
-            PhotoSource.BundledDrawable(getString("sourceVal"))
+        val src = when (optString("sourceType")) {
+            "file" -> PhotoSource.LocalFile(getString("sourceVal"))
+            "ms_image" -> PhotoSource.MediaStoreUri(getString("sourceVal"), isVideo = false)
+            "ms_video" -> PhotoSource.MediaStoreUri(getString("sourceVal"), isVideo = true)
+            else -> PhotoSource.BundledDrawable(getString("sourceVal"))
         }
+        val kind = runCatching { MediaKind.valueOf(optString("mediaKind", MediaKind.IMAGE.name)) }
+            .getOrDefault(MediaKind.IMAGE)
         val albumRaw = optString("albumId", "")
         return PhotoItem(
             id = getString("id"),
@@ -424,6 +488,8 @@ class GalleryRepository(private val context: Context) {
             isPrivate = optBoolean("isPrivate", false),
             isEditedCopy = optBoolean("isEditedCopy", false),
             sizeLabel = optString("sizeLabel", "—"),
+            mediaKind = kind,
+            durationMillis = optLong("durationMillis", 0L),
             edits = optJSONObject("edits")?.toEditState() ?: PhotoEditState()
         )
     }
@@ -433,6 +499,10 @@ class GalleryRepository(private val context: Context) {
         put("flipH", flipHorizontal)
         put("flipV", flipVertical)
         put("crop", cropAspect.name)
+        put("cropL", cropRect.left.toDouble())
+        put("cropT", cropRect.top.toDouble())
+        put("cropR", cropRect.right.toDouble())
+        put("cropB", cropRect.bottom.toDouble())
         put("brightness", brightness.toDouble())
         put("contrast", contrast.toDouble())
         put("saturation", saturation.toDouble())
@@ -503,12 +573,19 @@ class GalleryRepository(private val context: Context) {
                 )
             }
         }
+        val cropRect = CropRect(
+            left = optDouble("cropL", 0.0).toFloat(),
+            top = optDouble("cropT", 0.0).toFloat(),
+            right = optDouble("cropR", 1.0).toFloat(),
+            bottom = optDouble("cropB", 1.0).toFloat()
+        ).clamped(minSize = 0.08f)
         return PhotoEditState(
             rotationDegrees = optInt("rotation", 0),
             flipHorizontal = optBoolean("flipH", false),
             flipVertical = optBoolean("flipV", false),
             cropAspect = runCatching { CropAspect.valueOf(optString("crop", "FREE")) }
                 .getOrDefault(CropAspect.FREE),
+            cropRect = cropRect,
             brightness = optDouble("brightness", 0.0).toFloat(),
             contrast = optDouble("contrast", 1.0).toFloat(),
             saturation = optDouble("saturation", 1.0).toFloat(),
@@ -529,5 +606,11 @@ class GalleryRepository(private val context: Context) {
         const val KEY_TRANSPARENCY_MODE = "transparency_mode"
         const val KEY_GRID_COLUMNS = "grid_columns"
         const val KEY_LOW_RAM_MODE = "low_ram_mode"
+        const val KEY_VAULT_AUTO_LOCK = "vault_auto_lock"
+        const val KEY_AUTO_SCAN_RESUME = "auto_scan_on_resume"
+        const val KEY_LIVE_WATCHER = "live_camera_watcher"
+        const val KEY_DEFAULT_EXPORT_PRESET = "default_export_preset"
+        const val KEY_CACHE_SIZE_MB = "thumbnail_cache_size_mb"
+        const val KEY_PROMPTED_MEDIA_PERM = "prompted_media_permission"
     }
 }

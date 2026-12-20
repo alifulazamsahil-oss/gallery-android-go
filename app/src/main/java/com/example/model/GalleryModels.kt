@@ -76,12 +76,78 @@ enum class PhotoFilter(val displayName: String) {
     INK_BW("Ink B&W")
 }
 
+enum class MediaKind {
+    IMAGE,
+    VIDEO
+}
+
+enum class VaultAutoLockTimeout(val label: String, val shortLabel: String, val timeoutMillis: Long) {
+    IMMEDIATE("Immediate", "Immediate", 0L),
+    SEC_30("30 seconds", "30s", 30_000L),
+    MIN_1("1 minute", "1m", 60_000L),
+    MIN_5("5 minutes", "5m", 300_000L)
+}
+
+enum class ExportPreset(
+    val label: String,
+    val detail: String,
+    val maxDimension: Int,
+    val defaultQuality: Int
+) {
+    WHATSAPP("WhatsApp Friendly", "1280px max • compact size", 1280, 78),
+    BALANCED("Balanced", "1600px max • crisp detail", 1600, 85),
+    HIGH_QUALITY("High Quality", "1920px max • light compression", 1920, 92)
+}
+
 enum class CropAspect(val displayName: String, val ratio: Float?) {
     FREE("Free", null),
+    ORIGINAL("Original", null),
     SQUARE("1:1", 1f),
     FOUR_THREE("4:3", 4f / 3f),
     THREE_FOUR("3:4", 3f / 4f),
     SIXTEEN_NINE("16:9", 16f / 9f)
+}
+
+@Immutable
+data class CropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0.05f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0.05f)
+    val isFullFrame: Boolean
+        get() = left <= 0.005f && top <= 0.005f && right >= 0.995f && bottom >= 0.995f
+
+    fun clamped(minSize: Float = 0.15f): CropRect {
+        val safeL = left.coerceIn(0f, 1f - minSize)
+        val safeT = top.coerceIn(0f, 1f - minSize)
+        val safeR = right.coerceIn(safeL + minSize, 1f)
+        val safeB = bottom.coerceIn(safeT + minSize, 1f)
+        return CropRect(safeL, safeT, safeR, safeB)
+    }
+
+    companion object {
+        val FULL = CropRect(0f, 0f, 1f, 1f)
+
+        /**
+         * Returns a centered normalized CropRect inside a frame of [frameAspect] (w/h)
+         * matching [targetRatio] (w/h).
+         */
+        fun centeredForRatio(targetRatio: Float, frameAspect: Float): CropRect {
+            if (targetRatio <= 0f || frameAspect <= 0f) return FULL
+            return if (frameAspect > targetRatio) {
+                val fracW = (targetRatio / frameAspect).coerceIn(0.15f, 1f)
+                val pad = (1f - fracW) / 2f
+                CropRect(left = pad, top = 0f, right = 1f - pad, bottom = 1f)
+            } else {
+                val fracH = (frameAspect / targetRatio).coerceIn(0.15f, 1f)
+                val pad = (1f - fracH) / 2f
+                CropRect(left = 0f, top = pad, right = 1f, bottom = 1f - pad)
+            }
+        }
+    }
 }
 
 @Immutable
@@ -113,6 +179,7 @@ data class PhotoEditState(
     val flipHorizontal: Boolean = false,
     val flipVertical: Boolean = false,
     val cropAspect: CropAspect = CropAspect.FREE,
+    val cropRect: CropRect = CropRect.FULL,
     val brightness: Float = 0f,     // -1f..1f
     val contrast: Float = 1f,       // 0.5f..1.6f
     val saturation: Float = 1f,     // 0f..2f
@@ -127,6 +194,7 @@ data class PhotoEditState(
             flipHorizontal ||
             flipVertical ||
             cropAspect != CropAspect.FREE ||
+            !cropRect.isFullFrame ||
             brightness != 0f ||
             contrast != 1f ||
             saturation != 1f ||
@@ -140,6 +208,7 @@ data class PhotoEditState(
 sealed interface PhotoSource {
     data class BundledDrawable(val drawableName: String) : PhotoSource
     data class LocalFile(val path: String) : PhotoSource
+    data class MediaStoreUri(val uriString: String, val isVideo: Boolean = false) : PhotoSource
 }
 
 @Immutable
@@ -156,6 +225,8 @@ data class PhotoItem(
     val isPrivate: Boolean = false,
     val isEditedCopy: Boolean = false,
     val sizeLabel: String = "—",
+    val mediaKind: MediaKind = MediaKind.IMAGE,
+    val durationMillis: Long = 0L,
     val edits: PhotoEditState = PhotoEditState()
 )
 

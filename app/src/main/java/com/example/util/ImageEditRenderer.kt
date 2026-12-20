@@ -206,6 +206,20 @@ object ImageEditRenderer {
                     }
                     BitmapFactory.decodeFile(source.path, decodeOpts)
                 }
+                is PhotoSource.MediaStoreUri -> {
+                    val uri = android.net.Uri.parse(source.uriString)
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, boundsOpts)
+                    }
+                    val sample = calculateInSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, maxDimension)
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    }
+                }
             }
         }.getOrNull()
     }
@@ -235,8 +249,17 @@ object ImageEditRenderer {
             sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, transformMatrix, true
         )
 
-        // 2. Crop to target aspect ratio centered
-        val cropped = cropToAspect(transformed, edits.cropAspect)
+        // 2. Apply freehand CropRect first (with safe clamping), or fallback to aspect center-crop
+        val cropped = if (!edits.cropRect.isFullFrame) {
+            val safe = edits.cropRect.clamped(minSize = 0.08f)
+            val x = (safe.left * transformed.width).roundToInt().coerceIn(0, (transformed.width - 1).coerceAtLeast(0))
+            val y = (safe.top * transformed.height).roundToInt().coerceIn(0, (transformed.height - 1).coerceAtLeast(0))
+            val w = (safe.width * transformed.width).roundToInt().coerceIn(1, (transformed.width - x).coerceAtLeast(1))
+            val h = (safe.height * transformed.height).roundToInt().coerceIn(1, (transformed.height - y).coerceAtLeast(1))
+            Bitmap.createBitmap(transformed, x, y, w, h)
+        } else {
+            cropToAspect(transformed, edits.cropAspect)
+        }
         if (cropped !== transformed && transformed !== sourceBitmap) {
             transformed.recycle()
         }
