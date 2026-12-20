@@ -288,8 +288,12 @@ fun WatercolorGlassCard(
     )
 }
 
+private val drawableResCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
 /**
  * Thumbnail-first Coil image loader respecting Low-RAM Mode for Android Go devices.
+ * Uses RGB_565, INEXACT downsampling, cached resource lookups, and stable cache keys
+ * so grid flings stay allocation-free and silky smooth.
  */
 @Composable
 fun GalleryPhotoImage(
@@ -297,55 +301,79 @@ fun GalleryPhotoImage(
     contentDescription: String?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    thumbnailMaxPx: Int = 420,
+    thumbnailMaxPx: Int = 360,
     editsOverride: PhotoEditState? = null
 ) {
     val context = LocalContext.current
     val lowRam = LocalLowRamMode.current
     val edits = editsOverride ?: photo.edits
-    val effectiveMaxPx = if (lowRam && thumbnailMaxPx <= 500) 240 else thumbnailMaxPx
+    val isGridThumb = thumbnailMaxPx <= 500
+    val effectiveMaxPx = when {
+        lowRam && isGridThumb -> 220
+        else -> thumbnailMaxPx
+    }
 
     val modelData: Any? = remember(photo.source) {
         when (val src = photo.source) {
             is PhotoSource.BundledDrawable -> {
-                val id = context.resources.getIdentifier(
-                    src.drawableName,
-                    "drawable",
-                    context.packageName
-                )
-                if (id != 0) id else null
+                val cached = drawableResCache.getOrPut(src.drawableName) {
+                    context.resources.getIdentifier(
+                        src.drawableName,
+                        "drawable",
+                        context.packageName
+                    )
+                }
+                if (cached != 0) cached else null
             }
             is PhotoSource.LocalFile -> File(src.path)
             is PhotoSource.MediaStoreUri -> android.net.Uri.parse(src.uriString)
         }
     }
 
+    val hasColorEdits = edits.brightness != 0f ||
+        edits.contrast != 1f ||
+        edits.saturation != 1f ||
+        edits.warmth != 0f ||
+        edits.filter != com.example.model.PhotoFilter.ORIGINAL
+
     val colorFilter: ColorFilter? = remember(
+        hasColorEdits,
         edits.brightness,
         edits.contrast,
         edits.saturation,
         edits.warmth,
         edits.filter
     ) {
-        if (edits.brightness == 0f &&
-            edits.contrast == 1f &&
-            edits.saturation == 1f &&
-            edits.warmth == 0f &&
-            edits.filter == com.example.model.PhotoFilter.ORIGINAL
-        ) {
-            null
-        } else {
-            ColorFilter.colorMatrix(ImageEditRenderer.buildComposeColorMatrix(edits))
-        }
+        if (!hasColorEdits) null
+        else ColorFilter.colorMatrix(ImageEditRenderer.buildComposeColorMatrix(edits))
     }
 
-    val request = remember(modelData, effectiveMaxPx, lowRam) {
+    val cacheKey = remember(photo.id, effectiveMaxPx) {
+        "${photo.id}_$effectiveMaxPx"
+    }
+
+    val request = remember(modelData, effectiveMaxPx, lowRam, isGridThumb, cacheKey) {
         ImageRequest.Builder(context)
             .data(modelData)
             .size(effectiveMaxPx)
-            .crossfade(if (lowRam) 0 else 150)
+            .precision(coil.size.Precision.INEXACT)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .crossfade(if (lowRam || isGridThumb) 0 else 120)
+            .allowRgb565(isGridThumb || lowRam)
             .allowHardware(true)
             .build()
+    }
+
+    val hasTransformEdits = edits.rotationDegrees != 0 || edits.flipHorizontal || edits.flipVertical
+    val imageModifier = if (hasTransformEdits) {
+        modifier.graphicsLayer {
+            rotationZ = edits.rotationDegrees.toFloat()
+            scaleX = if (edits.flipHorizontal) -1f else 1f
+            scaleY = if (edits.flipVertical) -1f else 1f
+        }
+    } else {
+        modifier
     }
 
     AsyncImage(
@@ -353,10 +381,6 @@ fun GalleryPhotoImage(
         contentDescription = contentDescription,
         contentScale = contentScale,
         colorFilter = colorFilter,
-        modifier = modifier.graphicsLayer {
-            rotationZ = edits.rotationDegrees.toFloat()
-            scaleX = if (edits.flipHorizontal) -1f else 1f
-            scaleY = if (edits.flipVertical) -1f else 1f
-        }
+        modifier = imageModifier
     )
 }

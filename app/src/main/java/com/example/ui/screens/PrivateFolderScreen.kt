@@ -230,7 +230,7 @@ fun PrivateFolderScreen(
                             verticalArrangement = Arrangement.spacedBy(if (columns == 2) 8.dp else 5.dp),
                             modifier = Modifier.testTag("private_photos_grid")
                         ) {
-                            item(key = "private_toolbar", span = { GridItemSpan(maxLineSpan) }) {
+                            item(key = "private_toolbar", contentType = "toolbar", span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -285,7 +285,11 @@ fun PrivateFolderScreen(
                                 }
                             }
 
-                            items(items = privatePhotos, key = { it.id }) { photo ->
+                            items(
+                                items = privatePhotos,
+                                key = { it.id },
+                                contentType = { "private_tile" }
+                            ) { photo ->
                                 val isSelected = photo.id in selectedIds
                                 val shape = RoundedCornerShape(12.dp)
                                 Box(
@@ -310,7 +314,7 @@ fun PrivateFolderScreen(
                                         photo = photo,
                                         contentDescription = photo.title,
                                         contentScale = ContentScale.Crop,
-                                        thumbnailMaxPx = 380,
+                                        thumbnailMaxPx = 280,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     Box(

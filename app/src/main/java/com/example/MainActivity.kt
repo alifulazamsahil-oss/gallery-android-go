@@ -144,6 +144,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Configure lightweight Android Go-friendly Coil ImageLoader once at startup
+        val loader = coil.ImageLoader.Builder(applicationContext)
+            .memoryCache {
+                coil.memory.MemoryCache.Builder(applicationContext)
+                    .maxSizePercent(0.16)
+                    .strongReferencesEnabled(true)
+                    .build()
+            }
+            .diskCache {
+                coil.disk.DiskCache.Builder()
+                    .directory(cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(32L * 1024L * 1024L)
+                    .build()
+            }
+            .allowRgb565(true)
+            .respectCacheHeaders(false)
+            .crossfade(false)
+            .build()
+        coil.Coil.setImageLoader(loader)
+
         setContent {
             GalleryApp()
         }
@@ -801,17 +822,34 @@ fun GalleryApp(
                     )
                 }
 
-                // Photo Preview Dialog (pinch/double-tap zoom + floating adaptive action bar)
+                // Photo Preview Dialog (HorizontalPager swipe + conflict-free pinch/double-tap zoom + auto-hide bar)
                 uiState.previewPhoto?.let { photo ->
+                    val viewerPhotos = remember(
+                        uiState.isPrivateFolderOpen,
+                        uiState.activeAlbumId,
+                        uiState.activeQuickFilter,
+                        uiState.photos
+                    ) {
+                        when {
+                            uiState.isPrivateFolderOpen -> uiState.privatePhotos
+                            uiState.activeAlbumId != null -> uiState.visiblePhotos.filter { it.albumId == uiState.activeAlbumId }
+                            uiState.activeQuickFilter == QuickCollectionFilter.FAVORITES -> uiState.favoritePhotos
+                            uiState.activeQuickFilter == QuickCollectionFilter.EXPORTS -> uiState.exportedPhotos
+                            uiState.activeQuickFilter == QuickCollectionFilter.SCREENSHOTS -> uiState.screenshotPhotos
+                            else -> uiState.visiblePhotos
+                        }
+                    }
                     PhotoPreviewDialog(
-                        photo = photo,
-                        onToggleFavorite = { viewModel.toggleFavorite(photo.id) },
-                        onEdit = { viewModel.openEditor(photo.id) },
-                        onExportResize = { viewModel.openResizeExport(photo.id, photo.edits) },
-                        onTogglePrivate = {
-                            viewModel.setPhotosPrivate(setOf(photo.id), makePrivate = !photo.isPrivate)
+                        photos = viewerPhotos,
+                        initialPhotoId = photo.id,
+                        onPhotoChanged = viewModel::onPreviewPageChanged,
+                        onToggleFavorite = { item -> viewModel.toggleFavorite(item.id) },
+                        onEdit = { item -> viewModel.openEditor(item.id) },
+                        onExportResize = { item -> viewModel.openResizeExport(item.id, item.edits) },
+                        onTogglePrivate = { item ->
+                            viewModel.setPhotosPrivate(setOf(item.id), makePrivate = !item.isPrivate)
                         },
-                        onDelete = { viewModel.deletePhotos(setOf(photo.id)) },
+                        onDelete = { item -> viewModel.deletePhotos(setOf(item.id)) },
                         onDismiss = viewModel::closePreview
                     )
                 }

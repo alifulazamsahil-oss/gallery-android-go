@@ -728,6 +728,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(previewPhotoId = photoId) }
     }
 
+    fun onPreviewPageChanged(photoId: String) {
+        if (_uiState.value.previewPhotoId != photoId) {
+            _uiState.update { it.copy(previewPhotoId = photoId) }
+        }
+    }
+
     fun closePreview() {
         _uiState.update { it.copy(previewPhotoId = null) }
     }

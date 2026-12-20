@@ -12,9 +12,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +37,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -63,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -76,15 +83,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +102,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.media.AndroidMediaBridge
+import com.example.model.MediaKind
 import com.example.model.PhotoItem
 import com.example.ui.components.GalleryPhotoImage
 import com.example.ui.components.LocalLowRamMode
@@ -122,19 +132,24 @@ fun PhotosScreen(
 ) {
     val tokens = WatercolorTheme.tokens
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val gridState = rememberLazyGridState()
     val isSelectionMode = selectedIds.isNotEmpty()
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
-    // Map of tile bounds in root coordinates for smooth drag-across multi-selection
+    // Map of tile bounds populated ONLY while Multi-Select Mode is active (zero per-frame overhead on scroll)
     val tileBoundsInRoot = remember { mutableStateMapOf<String, Rect>() }
     var gridOriginInRoot by remember { mutableStateOf(Offset.Zero) }
 
+    LaunchedEffect(isSelectionMode) {
+        if (!isSelectionMode && tileBoundsInRoot.isNotEmpty()) {
+            tileBoundsInRoot.clear()
+        }
+    }
+
+    // Group chronologically (input lists from ViewModel are already newest-first)
     val grouped = remember(photos) {
-        photos
-            .sortedByDescending { it.timestampMillis }
-            .groupBy { it.dateLabel }
-            .entries
-            .toList()
+        photos.groupBy { it.dateLabel }.entries.toList()
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -142,6 +157,18 @@ fun PhotosScreen(
             maxOf(preferredColumns, 4)
         } else {
             preferredColumns.coerceIn(2, 4)
+        }
+        val gapDp = if (columns == 2) 8.dp else 5.dp
+        val cornerRadiusDp = if (columns == 2) 16 else 12
+        val tileShape = remember(cornerRadiusDp) { RoundedCornerShape(cornerRadiusDp.dp) }
+        val tileBorderColor = remember(tokens.glassStroke) { tokens.glassStroke.copy(alpha = 0.65f) }
+        val tilePlaceholderColor = remember(tokens.primaryWash) { tokens.primaryWash.copy(alpha = 0.28f) }
+
+        // Size decoded Coil thumbnails strictly to the visible grid cell width for buttery scroll performance
+        val gridThumbPx = remember(maxWidth, columns, density) {
+            val totalPadding = 24.dp + (gapDp * (columns - 1))
+            val cellWidthDp = ((maxWidth - totalPadding) / columns).coerceAtLeast(64.dp)
+            with(density) { (cellWidthDp.toPx() * 1.15f).toInt() }.coerceIn(180, 360)
         }
 
         if (photos.isEmpty()) {
@@ -199,16 +226,13 @@ fun PhotosScreen(
                 }
             }
         } else {
-            Box(
-                modifier = Modifier
+            val containerModifier = if (isSelectionMode) {
+                Modifier
                     .fillMaxSize()
                     .onGloballyPositioned { coords ->
                         gridOriginInRoot = coords.boundsInRoot().topLeft
                     }
-                    // Drag-to-select runs ONLY when Multi-Select Mode is already active.
-                    // Never interferes with normal scrolling or Private Folder header/bottom-bar swipe.
                     .pointerInput(isSelectionMode) {
-                        if (!isSelectionMode) return@pointerInput
                         detectDragGestures(
                             onDrag = { change, _ ->
                                 change.consume()
@@ -222,8 +246,13 @@ fun PhotosScreen(
                             }
                         )
                     }
-            ) {
+            } else {
+                Modifier.fillMaxSize()
+            }
+
+            Box(modifier = containerModifier) {
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Fixed(columns),
                     userScrollEnabled = !isSelectionMode,
                     modifier = Modifier
@@ -232,16 +261,17 @@ fun PhotosScreen(
                     contentPadding = PaddingValues(
                         start = 12.dp,
                         end = 12.dp,
-                        top = contentPadding.calculateTopPadding() + 10.dp,
+                        top = contentPadding.calculateTopPadding() + 8.dp,
                         bottom = contentPadding.calculateBottomPadding() + (if (isSelectionMode) 112.dp else 24.dp)
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(if (columns == 2) 8.dp else 5.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (columns == 2) 8.dp else 5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(gapDp),
+                    verticalArrangement = Arrangement.spacedBy(gapDp)
                 ) {
                     // Show header ONLY during active multi-select mode (no Timeline summary card above Today)
                     if (isSelectionMode) {
                         item(
                             key = "photos_selection_header_bar",
+                            contentType = "selection_bar",
                             span = { GridItemSpan(maxLineSpan) }
                         ) {
                             WatercolorGlassCard(
@@ -292,12 +322,13 @@ fun PhotosScreen(
                     grouped.forEach { (dateLabel, datePhotos) ->
                         item(
                             key = "header_$dateLabel",
+                            contentType = "date_header",
                             span = { GridItemSpan(maxLineSpan) }
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 6.dp, end = 6.dp, top = 12.dp, bottom = 6.dp),
+                                    .padding(start = 6.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
@@ -317,14 +348,24 @@ fun PhotosScreen(
 
                         items(
                             items = datePhotos,
-                            key = { it.id }
+                            key = { it.id },
+                            contentType = { "photo_tile" }
                         ) { photo ->
+                            val isSelected = photo.id in selectedIds
                             PhotoGridTile(
                                 photo = photo,
-                                cornerRadiusDp = if (columns == 2) 16 else 12,
-                                isSelected = photo.id in selectedIds,
+                                shape = tileShape,
+                                placeholderColor = tilePlaceholderColor,
+                                idleBorderColor = tileBorderColor,
+                                activeBorderColor = tokens.primaryColor,
+                                thumbMaxPx = gridThumbPx,
+                                isSelected = isSelected,
                                 isSelectionMode = isSelectionMode,
-                                onPositionedInRoot = { rect -> tileBoundsInRoot[photo.id] = rect },
+                                onPositionedInRoot = if (isSelectionMode) {
+                                    { rect -> tileBoundsInRoot[photo.id] = rect }
+                                } else {
+                                    null
+                                },
                                 onClick = {
                                     if (isSelectionMode) onToggleSelection(photo.id)
                                     else onPhotoClick(photo)
@@ -456,62 +497,79 @@ private fun BatchBarItem(
 @Composable
 private fun PhotoGridTile(
     photo: PhotoItem,
-    cornerRadiusDp: Int,
+    shape: Shape,
+    placeholderColor: Color,
+    idleBorderColor: Color,
+    activeBorderColor: Color,
+    thumbMaxPx: Int,
     isSelected: Boolean,
     isSelectionMode: Boolean,
-    onPositionedInRoot: (Rect) -> Unit,
+    onPositionedInRoot: ((Rect) -> Unit)?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val tokens = WatercolorTheme.tokens
-    val shape = RoundedCornerShape(cornerRadiusDp.dp)
-    Box(
-        modifier = Modifier
-            .aspectRatio(1f)
-            .onGloballyPositioned { coords -> onPositionedInRoot(coords.boundsInRoot()) }
-            .clip(shape)
-            .background(tokens.primaryWash.copy(alpha = 0.28f))
-            .border(
-                width = if (isSelected) 2.5.dp else 0.75.dp,
-                color = if (isSelected) tokens.primaryColor else tokens.glassStroke.copy(alpha = 0.65f),
-                shape = shape
-            )
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
-            )
-            .testTag("photo_tile_${photo.id}")
-    ) {
+    val baseModifier = Modifier
+        .aspectRatio(1f)
+        .let { m ->
+            if (onPositionedInRoot != null) {
+                m.onGloballyPositioned { coords -> onPositionedInRoot(coords.boundsInRoot()) }
+            } else {
+                m
+            }
+        }
+        .clip(shape)
+        .background(placeholderColor)
+        .border(
+            width = if (isSelected) 2.5.dp else 0.75.dp,
+            color = if (isSelected) activeBorderColor else idleBorderColor,
+            shape = shape
+        )
+        .combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+        .testTag("photo_tile_${photo.id}")
+
+    Box(modifier = baseModifier) {
+        val imgMod = if (isSelected) {
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = 0.90f
+                    scaleY = 0.90f
+                }
+        } else {
+            Modifier.fillMaxSize()
+        }
+
         GalleryPhotoImage(
             photo = photo,
             contentDescription = photo.title,
             contentScale = ContentScale.Crop,
-            thumbnailMaxPx = 380,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val s = if (isSelected) 0.90f else 1f
-                    scaleX = s
-                    scaleY = s
-                }
+            thumbnailMaxPx = thumbMaxPx,
+            modifier = imgMod
         )
+
         if (isSelectionMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(if (isSelected) tokens.primaryColor.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.08f))
+                    .background(if (isSelected) activeBorderColor.copy(alpha = 0.20f) else Color.Black.copy(alpha = 0.08f))
             )
             Icon(
                 imageVector = Icons.Filled.CheckCircle,
                 contentDescription = if (isSelected) "Selected" else "Not selected",
-                tint = if (isSelected) tokens.primaryColor else Color.White.copy(alpha = 0.75f),
+                tint = if (isSelected) activeBorderColor else Color.White.copy(alpha = 0.75f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .size(22.dp)
                     .background(if (isSelected) Color.White else Color.Transparent, CircleShape)
             )
-        } else if (photo.mediaKind == com.example.model.MediaKind.VIDEO) {
+        } else if (photo.mediaKind == MediaKind.VIDEO) {
+            val durLabel = remember(photo.durationMillis) {
+                "▶ ${AndroidMediaBridge.formatDuration(photo.durationMillis)}"
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -521,7 +579,7 @@ private fun PhotoGridTile(
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "▶ ${com.example.media.AndroidMediaBridge.formatDuration(photo.durationMillis)}",
+                    text = durLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                     fontWeight = FontWeight.Medium
@@ -550,32 +608,65 @@ private fun PhotoGridTile(
 }
 
 /**
- * Full-screen photo viewer with:
- * - Pinch-to-zoom (1x..4x), pan clamping, and double-tap zoom (1x <-> 2.5x) isolated ONLY to the image stage.
- * - Floating adaptive watercolor bottom action bar: Edit, Lock, Delete, Info/Compress.
+ * Full-screen photo viewer backed by HorizontalPager:
+ * - Swipe left/right smoothly between photos at 1x zoom (`scale <= 1.02f`).
+ * - Pinch-to-zoom (1x..4x) & double-tap zoom (1x <-> 2.5x) isolated per page.
+ * - When zoomed in (`scale > 1.02f`), pager scrolling locks so single-finger drag pans within the zoomed photo first.
+ * - Floating adaptive watercolor bottom action bar auto-hides smoothly on zoom (respecting Low-RAM mode).
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun PhotoPreviewDialog(
-    photo: PhotoItem,
-    onToggleFavorite: () -> Unit,
-    onEdit: () -> Unit,
-    onExportResize: () -> Unit,
-    onTogglePrivate: () -> Unit,
-    onDelete: () -> Unit,
+    photos: List<PhotoItem>,
+    initialPhotoId: String,
+    onPhotoChanged: (String) -> Unit,
+    onToggleFavorite: (PhotoItem) -> Unit,
+    onEdit: (PhotoItem) -> Unit,
+    onExportResize: (PhotoItem) -> Unit,
+    onTogglePrivate: (PhotoItem) -> Unit,
+    onDelete: (PhotoItem) -> Unit,
     onDismiss: () -> Unit
 ) {
+    if (photos.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+
     val tokens = WatercolorTheme.tokens
-    var scale by remember(photo.id) { mutableFloatStateOf(1f) }
-    var offset by remember(photo.id) { mutableStateOf(Offset.Zero) }
+    val lowRam = LocalLowRamMode.current
+
+    val initialIndex = remember(initialPhotoId) {
+        photos.indexOfFirst { it.id == initialPhotoId }.coerceAtLeast(0)
+    }.coerceIn(0, (photos.size - 1).coerceAtLeast(0))
+
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex,
+        pageCount = { photos.size }
+    )
+
+    // Keep zoom/pan state bound to the currently active page
+    var currentScale by remember { mutableFloatStateOf(1f) }
+    var currentOffset by remember { mutableStateOf(Offset.Zero) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
-    fun clampOffset(raw: Offset, currentScale: Float): Offset {
-        if (currentScale <= 1f || stageSize == IntSize.Zero) return Offset.Zero
-        val maxX = ((currentScale - 1f) * stageSize.width) / 2f
-        val maxY = ((currentScale - 1f) * stageSize.height) / 2f
+    val safePage = pagerState.currentPage.coerceIn(0, photos.lastIndex)
+    val activePhoto = photos[safePage]
+    val isZoomed = currentScale > 1.02f
+
+    // Reset zoom when switching to an adjacent photo & sync active photo ID upstream
+    LaunchedEffect(pagerState.settledPage, photos) {
+        val settled = pagerState.settledPage.coerceIn(0, photos.lastIndex)
+        onPhotoChanged(photos[settled].id)
+        currentScale = 1f
+        currentOffset = Offset.Zero
+    }
+
+    fun clampOffset(raw: Offset, s: Float): Offset {
+        if (s <= 1.01f || stageSize == IntSize.Zero) return Offset.Zero
+        val maxX = ((s - 1f) * stageSize.width) / 2f
+        val maxY = ((s - 1f) * stageSize.height) / 2f
         return Offset(
             x = raw.x.coerceIn(-maxX, maxX),
             y = raw.y.coerceIn(-maxY, maxY)
@@ -591,56 +682,92 @@ fun PhotoPreviewDialog(
                 .fillMaxSize()
                 .background(Color(0xF50B1018))
         ) {
-            // Zoomable image stage ONLY — touch events stay isolated here
-            Box(
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !isZoomed,
+                beyondViewportPageCount = 1,
+                key = { idx -> photos[idx].id },
                 modifier = Modifier
                     .fillMaxSize()
                     .onSizeChanged { stageSize = it }
-                    .pointerInput(photo.id) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (scale > 1.2f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                    offset = clampOffset(offset, 2.5f)
-                                }
-                            }
-                        )
-                    }
-                    .pointerInput(photo.id) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(1f, 4f)
-                            scale = newScale
-                            offset = if (newScale <= 1.01f) {
-                                Offset.Zero
-                            } else {
-                                clampOffset(offset + pan, newScale)
-                            }
-                        }
-                    }
-                    .testTag("photo_zoom_stage"),
-                contentAlignment = Alignment.Center
-            ) {
-                GalleryPhotoImage(
-                    photo = photo,
-                    contentDescription = photo.title,
-                    contentScale = ContentScale.Fit,
-                    thumbnailMaxPx = 1440,
+                    .testTag("photo_viewer_pager")
+            ) { pageIndex ->
+                val pagePhoto = photos[pageIndex]
+                val isCurrentPage = pageIndex == safePage
+                val renderScale = if (isCurrentPage) currentScale else 1f
+                val renderOffset = if (isCurrentPage) currentOffset else Offset.Zero
+
+                // Conflict-free zoom + pan stage:
+                // - At 1x (`scale <= 1.02f`), single-finger horizontal drags pass UNCONSUMED straight to HorizontalPager!
+                // - Two-finger pinch ALWAYS zooms smoothly into 1x..4x.
+                // - Once zoomed (`scale > 1.02f`), HorizontalPager locks and single-finger drags pan inside the image.
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
+                        .pointerInput(pagePhoto.id, isCurrentPage) {
+                            if (!isCurrentPage) return@pointerInput
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (currentScale > 1.2f) {
+                                        currentScale = 1f
+                                        currentOffset = Offset.Zero
+                                    } else {
+                                        currentScale = 2.5f
+                                        currentOffset = clampOffset(currentOffset, 2.5f)
+                                    }
+                                }
+                            )
                         }
-                )
+                        .pointerInput(pagePhoto.id, isCurrentPage) {
+                            if (!isCurrentPage) return@pointerInput
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount >= 2) {
+                                        // Multi-touch pinch zoom (and two-finger pan)
+                                        val zoomFactor = event.calculateZoom()
+                                        val panDelta = event.calculatePan()
+                                        val nextScale = (currentScale * zoomFactor).coerceIn(1f, 4f)
+                                        currentScale = nextScale
+                                        currentOffset = if (nextScale <= 1.02f) {
+                                            Offset.Zero
+                                        } else {
+                                            clampOffset(currentOffset + panDelta, nextScale)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    } else if (currentScale > 1.02f && pressedCount == 1) {
+                                        // Single-finger pan while zoomed in
+                                        val panDelta = event.calculatePan()
+                                        if (panDelta != Offset.Zero) {
+                                            currentOffset = clampOffset(currentOffset + panDelta, currentScale)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                    // When currentScale <= 1.02f and pressedCount == 1, leave unconsumed so HorizontalPager swipes effortlessly!
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
+                        .testTag(if (isCurrentPage) "photo_zoom_stage" else "photo_page_$pageIndex"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GalleryPhotoImage(
+                        photo = pagePhoto,
+                        contentDescription = pagePhoto.title,
+                        contentScale = ContentScale.Fit,
+                        thumbnailMaxPx = if (lowRam) 960 else 1440,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = renderScale
+                                scaleY = renderScale
+                                translationX = renderOffset.x
+                                translationY = renderOffset.y
+                            }
+                    )
+                }
             }
-
-            val lowRam = LocalLowRamMode.current
-            val isZoomed = scale > 1.02f
 
             // Adaptive floating top bar (metadata subtitle fades gently while zoomed)
             Row(
@@ -657,7 +784,7 @@ fun PhotoPreviewDialog(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
                     Text(
-                        text = photo.title,
+                        text = activePhoto.title,
                         style = MaterialTheme.typography.titleMedium,
                         color = Color.White,
                         maxLines = 1,
@@ -668,22 +795,25 @@ fun PhotoPreviewDialog(
                         enter = fadeIn(tween(if (lowRam) 90 else 150)),
                         exit = fadeOut(tween(if (lowRam) 80 else 120))
                     ) {
+                        val posPrefix = if (photos.size > 1) "${safePage + 1}/${photos.size} • " else ""
                         Text(
-                            text = "${photo.dateLabel} • ${photo.width}×${photo.height} • ${photo.sizeLabel}",
+                            text = "$posPrefix${activePhoto.dateLabel} • ${activePhoto.width}×${activePhoto.height} • ${activePhoto.sizeLabel}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.80f)
+                            color = Color.White.copy(alpha = 0.80f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-                if (scale > 1.02f) {
+                if (isZoomed) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(tokens.sheetSurface)
                             .clickable {
-                                scale = 1f
-                                offset = Offset.Zero
+                                currentScale = 1f
+                                currentOffset = Offset.Zero
                             }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                             .testTag("viewer_zoom_badge")
@@ -691,7 +821,7 @@ fun PhotoPreviewDialog(
                         Icon(Icons.Outlined.ZoomIn, null, tint = tokens.primaryTextColor, modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = String.format(Locale.getDefault(), "%.1f×", scale),
+                            text = String.format(Locale.getDefault(), "%.1f×", currentScale),
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.inkPrimary,
                             fontWeight = FontWeight.SemiBold
@@ -700,13 +830,13 @@ fun PhotoPreviewDialog(
                     Spacer(modifier = Modifier.width(4.dp))
                 }
                 IconButton(
-                    onClick = onToggleFavorite,
+                    onClick = { onToggleFavorite(activePhoto) },
                     modifier = Modifier.testTag("preview_favorite_button")
                 ) {
                     Icon(
-                        imageVector = if (photo.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                        contentDescription = if (photo.isFavorite) "Remove favorite" else "Favorite",
-                        tint = if (photo.isFavorite) tokens.accentColor else Color.White
+                        imageVector = if (activePhoto.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                        contentDescription = if (activePhoto.isFavorite) "Remove favorite" else "Favorite",
+                        tint = if (activePhoto.isFavorite) tokens.accentColor else Color.White
                     )
                 }
                 IconButton(
@@ -757,14 +887,14 @@ fun PhotoPreviewDialog(
                             icon = Icons.Outlined.Edit,
                             label = "Edit",
                             tint = tokens.inkPrimary,
-                            onClick = onEdit,
+                            onClick = { onEdit(activePhoto) },
                             testTag = "preview_edit_button"
                         )
                         ViewerBarButton(
-                            icon = if (photo.isPrivate) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
-                            label = if (photo.isPrivate) "Unlock" else "Lock",
+                            icon = if (activePhoto.isPrivate) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                            label = if (activePhoto.isPrivate) "Unlock" else "Lock",
                             tint = tokens.primaryTextColor,
-                            onClick = onTogglePrivate,
+                            onClick = { onTogglePrivate(activePhoto) },
                             testTag = "preview_private_button"
                         )
                         ViewerBarButton(
@@ -794,12 +924,12 @@ fun PhotoPreviewDialog(
             titleContentColor = tokens.inkPrimary,
             textContentColor = tokens.inkSecondary,
             title = { Text("Delete photo?") },
-            text = { Text("\"${photo.title}\" will be removed from Gallery.") },
+            text = { Text("\"${activePhoto.title}\" will be removed from Gallery.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showDeleteConfirm = false
-                        onDelete()
+                        onDelete(activePhoto)
                     }
                 ) {
                     Text("Delete", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
@@ -838,18 +968,18 @@ fun PhotoPreviewDialog(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        InfoMetaRow("Title", photo.title)
-                        InfoMetaRow("Date", photo.dateLabel)
-                        InfoMetaRow("Dimensions", "${photo.width} × ${photo.height} px")
-                        InfoMetaRow("File Size", photo.sizeLabel)
-                        InfoMetaRow("Privacy", if (photo.isPrivate) "Locked Folder" else "Public Timeline")
-                        InfoMetaRow("Edits", if (photo.edits.hasEdits) "Non-destructive recipe saved" else "Original")
+                        InfoMetaRow("Title", activePhoto.title)
+                        InfoMetaRow("Date", activePhoto.dateLabel)
+                        InfoMetaRow("Dimensions", "${activePhoto.width} × ${activePhoto.height} px")
+                        InfoMetaRow("File Size", activePhoto.sizeLabel)
+                        InfoMetaRow("Privacy", if (activePhoto.isPrivate) "Locked Folder" else "Public Timeline")
+                        InfoMetaRow("Edits", if (activePhoto.edits.hasEdits) "Non-destructive recipe saved" else "Original")
                     }
                 }
                 Button(
                     onClick = {
                         showInfoSheet = false
-                        onExportResize()
+                        onExportResize(activePhoto)
                     },
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
