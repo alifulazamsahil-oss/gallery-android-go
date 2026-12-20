@@ -1,0 +1,6 @@
+{
+  "name": "Gallery",
+  "description": "A lightweight Android Go watercolor gallery app with a secret swipe-activated Private Folder, customizable frosted watercolor themes, and a non-destructive photo editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
